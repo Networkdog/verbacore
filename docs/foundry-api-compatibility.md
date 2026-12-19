@@ -112,12 +112,16 @@ Chat Completions; their instruction role is no longer automatically changed.
 
 ## Scope and Next Step
 
-This implementation covers API-key-authenticated resource endpoints and single-turn
-text/SSE requests. It does not add Microsoft Entra ID sign-in, project-endpoint token
-authentication, Responses API, tool execution, or multimodal requests. A model or
-resource that requires Entra ID cannot be used merely by placing a token in the
-API Key field. Claude's Foundry documentation explicitly identifies Entra-only
-models; consult the current model page. [4]
+This implementation covers both API-key-authenticated and **Microsoft Entra ID Service Principal**
+(`OAuth 2.0 client_credentials`) resource endpoints across **Azure OpenAI** (`scope = https://cognitiveservices.azure.com/.default`,
+`Cognitive Services OpenAI User` role) and **Microsoft Foundry** (`scope = https://ai.azure.com/.default`,
+`Foundry User` or `Cognitive Services User` role, supporting both `/openai/v1/chat/completions` and `/anthropic/v1/messages`
+with `Authorization: Bearer <token>`), including resources with `disableLocalAuth: true` and Entra-only
+deployments. Client secrets are encrypted at rest via Windows DPAPI (`azureClientSecretProtected`),
+Settings includes a one-click **Test Auth** verification action, and acquired Bearer tokens are cached
+in memory with both monotonic and wall-clock UTC expiry checks until 5 minutes before expiry (safe across
+Windows sleep/hibernation, and evicted immediately on credential rotation or HTTP 401). Interactive user
+browser sign-in, project-endpoint SDK agents, Responses API, tool execution, and multimodal requests remain out of scope.
 
 No Azure deployment, subscription modification, customer credential use, or paid
 inference call was performed. Local HTTP fixtures prove request/response contracts,
@@ -133,15 +137,10 @@ protocol support, but do not replace this capability policy.
 ## Validation
 
 ```powershell
-dotnet run --project tests/VerbaCore.PopupTests/VerbaCore.PopupTests.csproj -c Release -- --api-requests
-dotnet run --project tests/VerbaCore.PopupTests/VerbaCore.PopupTests.csproj -c Release -- --settings
+cargo test --release
 ```
 
-The first mode uses fake HTTP handlers and source-generated settings snapshots.
-The second renders the real settings control in an offscreen FluentWindow across
-four languages and two widths, checks binding errors and invalid-save rejection,
-and writes PNGs to the temporary directory. Neither writes user settings or calls
-an AI service. This does not replace a live deployment smoke test.
+`tests/parity_and_contracts.rs` uses deterministic mock HTTP transports, `serde` settings snapshots, and offscreen Direct2D renders across four languages (`ko`, `en`, `ja`, `zh`) and two widths (`480`, `760`), checking label overflow, option state resets, custom model preservation, and invalid-save rejection without writing user settings or calling an AI service. This does not replace a live deployment smoke test.
 
 ## Sources
 

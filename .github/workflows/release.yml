@@ -1,12 +1,22 @@
-name: Build and Release
+name: Build, Package and Release
 
 on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to package (used only on manual dispatch, e.g. 0.3.0)'
+        required: false
+        default: '0.2.0'
 
 permissions:
   contents: write
+  packages: write
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
   build-and-release:
@@ -16,52 +26,77 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          dotnet-version: '8.0.x'
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
 
-      - name: Extract version from tag
+      - name: Rust dependency cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Extract version and metadata
         id: version
         shell: pwsh
         env:
           REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
         run: |
-          $tag = $env:REF_NAME
-          $ver = $tag -replace '^v', ''
-          echo "VERSION=$ver" >> $env:GITHUB_OUTPUT
-          echo "TAG=$tag" >> $env:GITHUB_OUTPUT
+          if ($env:REF_NAME -match '^v(.+)$') {
+            $ver = $Matches[1]
+            $tag = $env:REF_NAME
+            $isTag = "true"
+          } else {
+            $ver = $env:INPUT_VERSION -replace '^v', ''
+            $tag = "v$ver"
+            $isTag = "false"
+          }
+          $repoLower = $env:REPO.ToLowerInvariant()
+          $ownerLower = $env:OWNER.ToLowerInvariant()
+          "VERSION=$ver" >> $env:GITHUB_OUTPUT
+          "TAG=$tag" >> $env:GITHUB_OUTPUT
+          "IS_TAG=$isTag" >> $env:GITHUB_OUTPUT
+          "REPO_LOWER=$repoLower" >> $env:GITHUB_OUTPUT
+          "OWNER_LOWER=$ownerLower" >> $env:GITHUB_OUTPUT
 
-      - name: Restore dependencies
-        run: dotnet restore src/VerbaCore/VerbaCore.csproj
-
-      - name: Publish (self-contained)
-        run: >
-          dotnet publish src/VerbaCore/VerbaCore.csproj
-          -c Release
-          -r win-x64
-          --self-contained true
-          -p:PublishSingleFile=true
-          -p:IncludeNativeLibrariesForSelfExtract=true
-          -p:Version=${{ steps.version.outputs.VERSION }}
-          -o publish-standalone
-
-      - name: Update installer version
+      - name: Stamp version in Cargo.toml and installer.iss
         shell: pwsh
         run: |
+          $ver = "${{ steps.version.outputs.VERSION }}"
+          $cargo = Get-Content Cargo.toml -Raw
+          $cargo = [regex]::Replace($cargo, '(?m)^version\s*=\s*".*?"', "version = `"$ver`"", 1)
+          Set-Content Cargo.toml $cargo -Encoding UTF8
+
           $iss = Get-Content installer.iss -Raw
-          $iss = $iss -replace '#define MyAppVersion ".*?"', "#define MyAppVersion `"${{ steps.version.outputs.VERSION }}`""
-          Set-Content installer.iss $iss
+          $iss = $iss -replace '#define MyAppVersion ".*?"', "#define MyAppVersion `"$ver`""
+          Set-Content installer.iss $iss -Encoding UTF8
+
+      - name: Lint and run release tests
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test --release
+
+      - name: Build native Windows x64 executable
+        shell: pwsh
+        run: |
+          cargo build --release --target x86_64-pc-windows-msvc --bin VerbaCore
+          New-Item -ItemType Directory -Force -Path publish-standalone | Out-Null
+          Copy-Item "target/x86_64-pc-windows-msvc/release/VerbaCore.exe" "publish-standalone/VerbaCore.exe" -Force
+          $exe = Get-Item "publish-standalone/VerbaCore.exe"
+          Write-Host "Built publish-standalone/VerbaCore.exe ($($exe.Length) bytes)"
 
       - name: Build installer (Inno Setup)
         uses: Minionguyjpro/Inno-Setup-Action@v1.2.5
         with:
           path: installer.iss
 
-      - name: Create ZIP archive
+      - name: Create portable ZIP archive
         shell: pwsh
         run: |
-          Compress-Archive -Path publish-standalone/* -DestinationPath "VerbaCore-${{ steps.version.outputs.VERSION }}-portable.zip"
+          $ver = "${{ steps.version.outputs.VERSION }}"
+          Compress-Archive -Path publish-standalone/* -DestinationPath "VerbaCore-$ver-portable.zip" -Force
 
       - name: Generate latest.json (auto-update manifest)
         shell: pwsh
@@ -87,7 +122,67 @@ jobs:
           ($manifest | ConvertTo-Json -Depth 4) | Set-Content -Path latest.json -Encoding UTF8
           Get-Content latest.json
 
+      - name: Pack NuGet package for GitHub Packages
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.version.outputs.VERSION }}"
+          New-Item -ItemType Directory -Force -Path packages-output | Out-Null
+          nuget pack packaging/VerbaCore.nuspec `
+            -Version $ver `
+            -OutputDirectory packages-output `
+            -NoPackageAnalysis
+
+      - name: Publish NuGet package to GitHub Packages
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ver = "${{ steps.version.outputs.VERSION }}"
+          $sourceUrl = "https://nuget.pkg.github.com/${{ github.repository_owner }}/index.json"
+          dotnet nuget push "packages-output/VerbaCore.$ver.nupkg" `
+            --source $sourceUrl `
+            --api-key $env:GITHUB_TOKEN `
+            --skip-duplicate
+
+      - name: Setup ORAS CLI for GitHub Packages (GHCR OCI)
+        uses: oras-project/setup-oras@v1
+
+      - name: Publish OCI artifacts to GitHub Packages (ghcr.io)
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ver = "${{ steps.version.outputs.VERSION }}"
+          $repoLower = "${{ steps.version.outputs.REPO_LOWER }}"
+          $ownerLower = "${{ steps.version.outputs.OWNER_LOWER }}"
+          $env:GITHUB_TOKEN | oras login ghcr.io -u $ownerLower --password-stdin
+
+          New-Item -ItemType Directory -Force -Path oci-stage | Out-Null
+          Copy-Item "publish-standalone/VerbaCore.exe" "oci-stage/VerbaCore.exe" -Force
+          Copy-Item "installer-output/VerbaCore-Setup-$ver.exe" "oci-stage/VerbaCore-Setup-$ver.exe" -Force
+          Copy-Item "VerbaCore-$ver-portable.zip" "oci-stage/VerbaCore-$ver-portable.zip" -Force
+          Copy-Item "latest.json" "oci-stage/latest.json" -Force
+
+          Push-Location oci-stage
+          try {
+            oras push "ghcr.io/${repoLower}:${ver}" `
+              --artifact-type "application/vnd.verbacore.release.v1" `
+              --annotation "org.opencontainers.image.source=https://github.com/${{ github.repository }}" `
+              --annotation "org.opencontainers.image.version=$ver" `
+              --annotation "org.opencontainers.image.licenses=MIT" `
+              --annotation "org.opencontainers.image.description=VerbaCore Windows 10/11 native Rust AI dictionary, translator, and code explainer" `
+              "VerbaCore.exe:application/vnd.microsoft.portable-executable" `
+              "VerbaCore-Setup-$ver.exe:application/vnd.microsoft.portable-executable" `
+              "VerbaCore-$ver-portable.zip:application/zip" `
+              "latest.json:application/json"
+
+            oras tag "ghcr.io/${repoLower}:${ver}" "latest"
+          } finally {
+            Pop-Location
+          }
+
       - name: Create GitHub Release
+        if: steps.version.outputs.IS_TAG == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.TAG }}
@@ -98,4 +193,5 @@ jobs:
           files: |
             installer-output/VerbaCore-Setup-${{ steps.version.outputs.VERSION }}.exe
             VerbaCore-${{ steps.version.outputs.VERSION }}-portable.zip
+            packages-output/VerbaCore.${{ steps.version.outputs.VERSION }}.nupkg
             latest.json

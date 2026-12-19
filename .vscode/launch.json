@@ -1,0 +1,81 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      // Default F5 profile: builds and launches under CodeLLDB, opening the Overlay immediately
+      // so you get instant visual confirmation instead of hiding silently in the tray.
+      "name": "VerbaCore (Debug)",
+      "type": "lldb",
+      "request": "launch",
+      "preLaunchTask": "build",
+      "program": "${workspaceFolder}\\target\\debug\\VerbaCore.exe",
+      "args": ["--show-overlay"],
+      "cwd": "${workspaceFolder}",
+      "env": {
+        "RUST_BACKTRACE": "1"
+      }
+    },
+    {
+      // Instant launch without running any preLaunchTask (uses existing target\debug\VerbaCore.exe).
+      "name": "VerbaCore (Quick Launch — Skip Build)",
+      "type": "lldb",
+      "request": "launch",
+      "program": "${workspaceFolder}\\target\\debug\\VerbaCore.exe",
+      "args": ["--show-overlay"],
+      "cwd": "${workspaceFolder}",
+      "env": {
+        "RUST_BACKTRACE": "1"
+      }
+    },
+    {
+      // Disables WH_KEYBOARD_LL while debugging so stepping over breakpoints (F10/F11)
+      // never triggers Windows' 300ms low-level keyboard hook timeout.
+      "name": "VerbaCore (Debug — Step Mode / No Hook)",
+      "type": "lldb",
+      "request": "launch",
+      "preLaunchTask": "build",
+      "program": "${workspaceFolder}\\target\\debug\\VerbaCore.exe",
+      "args": ["--no-hook", "--show-overlay"],
+      "cwd": "${workspaceFolder}",
+      "env": {
+        "RUST_BACKTRACE": "1"
+      }
+    },
+    {
+      "name": "VerbaCore (Debug — Open Settings)",
+      "type": "lldb",
+      "request": "launch",
+      "preLaunchTask": "build",
+      "program": "${workspaceFolder}\\target\\debug\\VerbaCore.exe",
+      "args": ["--no-hook", "--show-settings"],
+      "cwd": "${workspaceFolder}",
+      "env": {
+        "RUST_BACKTRACE": "1"
+      }
+    },
+    {
+      "name": "VerbaCore (Debug — Tray Only)",
+      "type": "lldb",
+      "request": "launch",
+      "preLaunchTask": "build",
+      "program": "${workspaceFolder}\\target\\debug\\VerbaCore.exe",
+      "args": [],
+      "cwd": "${workspaceFolder}",
+      "env": {
+        "RUST_BACKTRACE": "1"
+      }
+    },
+    {
+      "name": "VerbaCore Bench & Regression (Debug)",
+      "type": "lldb",
+      "request": "launch",
+      "preLaunchTask": "build-bench",
+      "program": "${workspaceFolder}\\target\\debug\\verbacore-bench.exe",
+      "args": ["--offscreen", "--selection", "--benchmark"],
+      "cwd": "${workspaceFolder}",
+      "env": {
+        "RUST_BACKTRACE": "1"
+      }
+    }
+  ]
+}

@@ -1,43 +1,28 @@
-## .NET
-bin/
-obj/
-*.user
-*.suo
-*.cache
-*.dll
+## Rust / Cargo
+/target/
+**/*.rs.bk
 *.pdb
-*.exe
+
+## Packaging & Release outputs
+/publish/
+/publish-standalone/
+/installer-output/
+/packages-output/
+*.nupkg
 
 ## IDE
 .vs/
-.vscode/
+.vscode/*
+!.vscode/launch.json
+!.vscode/tasks.json
+!.vscode/extensions.json
 *.sln.docstates
-
-## User-specific
-*.rsuser
-*.userosscache
-
-## NuGet
-**/[Pp]ackages/*
-!**/[Pp]ackages/build/
-*.nupkg
-
-## Build results
-[Dd]ebug/
-[Rr]elease/
-x64/
-x86/
 
 ## OS
 Thumbs.db
 ehthumbs.db
 Desktop.ini
 .DS_Store
-
-## Build outputs
-publish/
-publish-standalone/
-installer-output/
 
 ## Misc
 *.log

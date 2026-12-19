@@ -4,24 +4,24 @@ This document defines the official names for all features, windows, modules, and
 Use these names when communicating. When adding new elements, always assign a name and register it here.
 
 ## Windows & Overlays
-| Name | Class | Description |
-|------|-------|-------------|
-| **Overlay** | `OverlayWindow` | Transparent fullscreen overlay for input & results |
-| **SettingsPanel** | `SettingsWindow` | FluentWindow(Mica) settings + history panel |
+| Name | Type / Module | Description |
+|------|---------------|-------------|
+| **Overlay** | `ui::overlay::OverlayWindow` | Transparent per-pixel-alpha Direct2D/DirectWrite layered overlay for input & results |
+| **SettingsPanel** | `ui::settings_window::SettingsWindow` | Fluent Direct2D/Mica settings + history window (trims bitmap memory when hidden) |
 
 ## Input Modes
 | Name | Description |
 |------|-------------|
-| **EnsoMode** | Hold CapsLock + type through the native IME TextBox → lookup on release. Ephemeral mode |
-| **PersistentMode** | Quick-tap CapsLock (<0.5s) to open TextBox + Enter to look up. Stays open until dismissed |
+| **EnsoMode** | Hold CapsLock + type through native IMM32 IME on the Overlay HWND → lookup on release. Ephemeral mode |
+| **PersistentMode** | Quick-tap CapsLock (<0.5s) to open input + Enter to look up. Stays open until dismissed |
 
 ## Lookup Modes
 | Name | Enum | Description |
 |------|------|-------------|
-| **DictMode** | `LookupMode.Dictionary` | Word dictionary — etymology, IPA, pronunciation, examples |
-| **TransMode** | `LookupMode.Translate` | Translation — translation + nuance notes |
-| **AssistMode** | `LookupMode.Assist` | Assistant — explains code/URL/formula/non-language content |
-| **AutoMode** | `PromptBuilder.AutoSelectMode()` | ≤3 words → Dict, >3 words → Trans, non-language → Assist |
+| **DictMode** | `LookupMode::Dictionary` | Word dictionary — etymology, IPA, pronunciation, examples |
+| **TransMode** | `LookupMode::Translate` | Translation — translation + nuance notes |
+| **AssistMode** | `LookupMode::Assist` | Assistant — explains code/URL/formula/non-language content |
+| **AutoMode** | `PromptBuilder::auto_select_mode()` | ≤3 words → Dict, >3 words → Trans, non-language → Assist |
 
 ## Keyboard Shortcuts
 | Name | Key | Action |
@@ -37,30 +37,35 @@ Use these names when communicating. When adding new elements, always assign a na
 | **GlobalHotkey** | `Ctrl+Alt+V` (customizable) | Open PersistentMode from any app |
 
 ## Services
-| Name | Class | Description |
-|------|-------|-------------|
-| **KeyHook** | `CapsLockService` | Dedicated keyboard/mouse hook thread, EnsoHold/QuickTap detection, pre-focus buffer management |
-| **AiEngine** | `OpenAiService` | 7-provider protocol-aware requests, validation, responses, and SSE parsing |
-| **PromptEngine** | `PromptBuilder` | Mode-specific prompt generation + AutoMode selection |
-| **ConfigStore** | `SettingsService` | JSON settings + DPAPI encryption (source-generated) |
-| **HistoryStore** | `HistoryService` | JSON history + debounced save (source-generated) |
-| **TextGrabber** | `CursorTextService` | Clipboard-free captured-window selection with UIA, native Office, and IAccessible2 on a bounded MTA worker |
-| **OfficeSelection** | `OfficeSelectionReader` | Native document-window selection for Word/Outlook editor, Excel cells, and PowerPoint text |
-| **AccessibleSelection** | `AccessibleSelectionReader` | MSAA/IAccessible2 selected ranges, including Chromium renderer discovery |
-| **GlobalHotkeyService** | `HotkeyService` | NHotkey global hotkey registration/unregistration |
+| Name | Type / Module | Description |
+|------|---------------|-------------|
+| **KeyHook** | `platform::hooks::CapsLockService` | Dedicated keyboard/mouse hook thread, EnsoHold/QuickTap detection, pre-focus buffer management |
+| **AiEngine** | `services::ai::OpenAiService` | 7-provider protocol-aware requests, validation, responses, and SSE parsing over WinHTTP |
+| **PromptEngine** | `services::prompt::PromptBuilder` | Mode-specific prompt generation + zero-regex AutoMode selection |
+| **ConfigStore** | `services::settings::SettingsService` | JSON settings + Win32 DPAPI encryption (`serde`) |
+| **HistoryStore** | `services::history::HistoryService` | JSON history (200 items) + 500ms debounced save |
+| **CacheStore** | `services::cache::LookupCacheService` | 500-entry LRU + TTL lookup cache with `request-v2` SHA-256 identity |
+| **UpdateEngine** | `services::updater::UpdateService` | GitHub `latest.json` update check, SHA-256 verified download, and silent Inno Setup launcher |
+| **Localization** | `i18n::LocalizationService` | Zero-allocation runtime UI language switching (`ko`, `en`, `zh`, `ja`) |
+| **TextGrabber** | `platform::selection::CursorTextService` | Clipboard-free captured-window selection with UIA3, native Office, and IAccessible2 on a bounded MTA worker |
+| **OfficeSelection** | `platform::uia::try_read_office_selection` | Native `OBJID_NATIVEOM` `IDispatch` selection for Word/Outlook editor, Excel cells, and PowerPoint text |
+| **AccessibleSelection** | `platform::uia::try_read_accessible_selection` | MSAA/IAccessible2 selected ranges, including Chromium renderer discovery |
+| **GlobalHotkeyService** | `platform::hotkey::HotkeyService` | Win32 `RegisterHotKey` / `UnregisterHotKey` lifecycle |
 
 ## Models
-| Name | Class | Description |
-|------|-------|-------------|
-| **Config** | `AppSettings` | App-wide settings (provider, key, model, theme, position, size) |
-| **LookupResult** | `LookupResult` | Single lookup result + `LookupMode` enum |
-| **HistoryItem** | `LookupHistoryItem` | History entry (ID, input, response, timestamp) |
-| **JsonContexts** | `SettingsJsonContext`, `HistoryJsonContext`, `ApiJsonContext` | Source-generated JSON contexts |
+| Name | Struct | Description |
+|------|--------|-------------|
+| **Config** | `models::AppSettings` | App-wide settings (provider, key, model, theme, position, size, cache, update) |
+| **LookupResult** | `models::LookupResult` | Single lookup result + `LookupMode` enum |
+| **HistoryItem** | `models::LookupHistoryItem` | History entry (ID, input, timestamp) |
+| **LookupCache** | `models::LookupCache` | Persisted SHA-256 keyed response cache |
+| **UpdateInfo** | `models::UpdateInfo` | Auto-update release manifest (`latest.json`) |
 
 ## Enums
 | Name | Enum | Values |
 |------|------|--------|
 | **Provider** | `ApiProvider` | `OpenAI`, `AzureOpenAI`, `Anthropic`, `Google`, `OpenRouter`, `Custom`, `Foundry` |
+| **AzureAuthMode** | `AzureAuthMode` | `ApiKey`, `EntraServicePrincipal` |
 | **ApiProtocol** | `InferenceProtocol` | `ChatCompletions`, `AnthropicMessages` |
 | **ReasoningOptions** | `ReasoningMode` | `ModelDefault`, `OpenAiEffort`, `ThinkingEnabled`, `ThinkingDisabled`, `AnthropicAdaptive`, `AnthropicBudgeted` |
 | **InstructionRole** | `InstructionRole` | `System`, `Developer`, `User` |
@@ -74,6 +79,9 @@ Use these names when communicating. When adding new elements, always assign a na
 | Name | Binding | Description |
 |------|---------|-------------|
 | **ApiProtocol** | `Protocol` | Explicit Foundry/Custom request and response format |
+| **AzureAuthMode** | `azure_auth_mode` | Azure OpenAI / Foundry auth mode (`ApiKey` vs `EntraServicePrincipal`) |
+| **EntraServicePrincipalCredentials** | `azure_tenant_id`, `azure_client_id`, `azure_client_secret` | Entra ID Service Principal OAuth 2.0 client credentials (secret DPAPI-encrypted as `azureClientSecretProtected`) |
+| **EntraAuthTest** | `HitAction::TestEntraAuth` | Live OAuth 2.0 `client_credentials` token acquisition verification button in **SettingsPanel** |
 | **RequestOptions** | Advanced request options Expander | Collapsed by default; model-specific overrides |
 | **ReasoningOptions** | `SelectedReasoningMode`, `ReasoningEffort` | Explicit reasoning schema and optional effort |
 | **TokenLimit** | `TokenLimitParameter`, `MaxOutputTokens` | Optional Chat limit or required Messages limit |

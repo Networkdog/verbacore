@@ -40,7 +40,7 @@ Name: "startup"; Description: "Windows 시작 시 자동 실행"; GroupDescripti
 
 [Files]
 Source: "publish-standalone\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
-; Icons are embedded as WPF resources inside the exe — no need to ship them separately.
+; Icons, PerMonitorV2 DPI manifest, and resources are embedded directly inside the native Rust exe.
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

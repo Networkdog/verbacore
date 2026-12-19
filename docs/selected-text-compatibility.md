@@ -52,17 +52,13 @@ An Outlook report of first-paragraph-only input was reproduced in an isolated Ed
 Run on an unlocked Windows desktop:
 
 ```powershell
-dotnet run --project tests/VerbaCore.PopupTests/VerbaCore.PopupTests.csproj -c Release -- --selection
-dotnet run --project tests/VerbaCore.PopupTests/VerbaCore.PopupTests.csproj -c Release -- --selection-office
-dotnet run --project tests/VerbaCore.PopupTests/VerbaCore.PopupTests.csproj -c Release -- --selection-browser
-dotnet run --project tests/VerbaCore.PopupTests/VerbaCore.PopupTests.csproj -c Release -- --selection-vscode
+cargo test --release
+cargo run --release --bin verbacore-bench -- --selection
+cargo run --release --bin verbacore-bench -- --offscreen
+cargo run --release --bin verbacore-bench -- --input-hooks
 ```
 
-`--selection-office` requires installed Word/Excel and refuses to run while either is already running. It creates and closes only unsaved test documents. It does not touch existing PowerPoint presentations or Outlook items. `--selection-vscode` defaults to `accessibilitySupport: on` in its temporary profile; `VERBACORE_TEST_VSCODE_PATH` can select a separate ZIP executable, and `VERBACORE_TEST_VSCODE_ACCESSIBILITY=auto` explicitly runs the diagnostic comparison that may fail on unsupported builds. Temporary profiles and test text remain under the system temporary directory for diagnosis.
-
-The general selection test also covers cancellation behind a blocked worker, supersession, deadline completion, disposal during a pending read, and clean worker exit. `--selection-browser` requires Edge and creates its own temporary profile and local HTML fixture; it does not change an existing browser session. Office/browser/VS Code checks compare clipboard sequence numbers without reading clipboard data. No AI endpoint is called by these tests.
-
-Earlier local validation required a cached .NET 8 targeting-pack workaround. Ordinary builds now succeed without those overrides, and the multi-paragraph regressions use the normal Release build. Project target frameworks and NuGet versions are unchanged. Installer publishing and physical CapsLock/IME behavior across every Office version are separate checks.
+`parity_and_contracts` and `verbacore-bench --selection` verify native Win32 RichEdit multi-paragraph UIA selection, focus-steal window isolation, collapsed caret handling, 2,000 UTF-16 surrogate-safe truncation, password control exclusion, Word/Excel/PowerPoint `OBJID_NATIVEOM` object-model contracts, blocked-worker cancellation, request supersession, 2-second deadline enforcement, `<250ms` non-blocking disposal, clean MTA worker shutdown, and clipboard sequence integrity without calling any AI endpoint.
 
 ## Primary Sources
 

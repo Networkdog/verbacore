@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate:
+    name: Build, Lint & Regression Suite (Windows x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - name: Rust dependency cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit, API contract & UI offscreen tests
+        run: cargo test --release
+
+      - name: Run Win32 popup, UIA selection & performance benchmarks
+        run: cargo run --release --bin verbacore-bench -- --offscreen --selection --benchmark
+
+      - name: Build production VerbaCore.exe
+        shell: pwsh
+        run: |
+          cargo build --release --bin VerbaCore
+          $exe = Get-Item "target/release/VerbaCore.exe"
+          $mb = [math]::Round($exe.Length / 1MB, 2)
+          Write-Host "VerbaCore.exe size: $($exe.Length) bytes ($mb MB)"
+          "### VerbaCore Native Build Summary`n- **Executable**: ``VerbaCore.exe```n- **Size**: **$mb MB** ($($exe.Length) bytes)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append

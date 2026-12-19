@@ -1,0 +1,78 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "build",
+      "type": "process",
+      "command": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        "$env:Path = \"$env:USERPROFILE\\.cargo\\bin;$env:LOCALAPPDATA\\Microsoft\\WinGet\\Packages\\BrechtSanders.WinLibs.POSIX.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe\\mingw64\\bin;$env:Path\"; Get-Process -Name VerbaCore -ErrorAction SilentlyContinue | ForEach-Object { $_.Kill(); [void]$_.WaitForExit(3000) }; & \"$env:USERPROFILE\\.cargo\\bin\\cargo.exe\" build --bin VerbaCore; exit $LASTEXITCODE"
+      ],
+      "group": { "kind": "build", "isDefault": true },
+      "presentation": { "reveal": "always", "panel": "shared", "focus": false, "clear": true },
+      "problemMatcher": []
+    },
+    {
+      "label": "build-bench",
+      "type": "process",
+      "command": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        "$env:Path = \"$env:USERPROFILE\\.cargo\\bin;$env:LOCALAPPDATA\\Microsoft\\WinGet\\Packages\\BrechtSanders.WinLibs.POSIX.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe\\mingw64\\bin;$env:Path\"; Get-Process -Name VerbaCore -ErrorAction SilentlyContinue | ForEach-Object { $_.Kill(); [void]$_.WaitForExit(3000) }; & \"$env:USERPROFILE\\.cargo\\bin\\cargo.exe\" build --bin verbacore-bench; exit $LASTEXITCODE"
+      ],
+      "group": "build",
+      "presentation": { "reveal": "always", "panel": "shared", "focus": false, "clear": true },
+      "problemMatcher": []
+    },
+    {
+      "label": "build-release",
+      "type": "process",
+      "command": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        "$env:Path = \"$env:USERPROFILE\\.cargo\\bin;$env:LOCALAPPDATA\\Microsoft\\WinGet\\Packages\\BrechtSanders.WinLibs.POSIX.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe\\mingw64\\bin;$env:Path\"; Get-Process -Name VerbaCore -ErrorAction SilentlyContinue | ForEach-Object { $_.Kill(); [void]$_.WaitForExit(3000) }; & \"$env:USERPROFILE\\.cargo\\bin\\cargo.exe\" build --release --bin VerbaCore; exit $LASTEXITCODE"
+      ],
+      "group": "build",
+      "presentation": { "reveal": "always", "panel": "shared", "focus": false, "clear": true },
+      "problemMatcher": []
+    },
+    {
+      "label": "test",
+      "type": "process",
+      "command": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        "$env:Path = \"$env:USERPROFILE\\.cargo\\bin;$env:LOCALAPPDATA\\Microsoft\\WinGet\\Packages\\BrechtSanders.WinLibs.POSIX.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe\\mingw64\\bin;$env:Path\"; & \"$env:USERPROFILE\\.cargo\\bin\\cargo.exe\" test; exit $LASTEXITCODE"
+      ],
+      "group": "test",
+      "presentation": { "reveal": "always", "panel": "shared", "focus": false, "clear": true },
+      "problemMatcher": []
+    },
+    {
+      "label": "clean",
+      "type": "process",
+      "command": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        "& \"$env:USERPROFILE\\.cargo\\bin\\cargo.exe\" clean; exit $LASTEXITCODE"
+      ],
+      "problemMatcher": []
+    }
+  ]
+}

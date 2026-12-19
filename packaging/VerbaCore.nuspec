@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2013/05/nuspec.xsd">
+  <metadata>
+    <id>VerbaCore</id>
+    <version>0.2.0</version>
+    <title>VerbaCore</title>
+    <authors>Networkdog</authors>
+    <owners>Networkdog</owners>
+    <license type="expression">MIT</license>
+    <projectUrl>https://github.com/Networkdog/verbacore</projectUrl>
+    <repository type="git" url="https://github.com/Networkdog/verbacore.git" />
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <readme>docs\README.md</readme>
+    <description>Ultra-lightweight Windows 10/11 native Rust AI dictionary, translator, and code explainer living in the system tray.</description>
+    <tags>windows rust dictionary translator ai capslock direct2d native</tags>
+  </metadata>
+  <files>
+    <file src="..\publish-standalone\VerbaCore.exe" target="tools\win-x64\VerbaCore.exe" />
+    <file src="..\LICENSE" target="LICENSE" />
+    <file src="..\README.md" target="docs\README.md" />
+  </files>
+</package>

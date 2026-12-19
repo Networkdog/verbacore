@@ -26,8 +26,9 @@ A keystroke-fast AI dictionary, translator, and code explainer that lives in you
 
 <p>
   <img src="https://img.shields.io/badge/Windows-10%2F11-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows">
-  <img src="https://img.shields.io/badge/.NET-8.0-512BD4?style=flat-square&logo=dotnet&logoColor=white" alt=".NET 8">
-  <img src="https://img.shields.io/badge/C%23-12-239120?style=flat-square&logo=csharp&logoColor=white" alt="C# 12">
+  <img src="https://img.shields.io/badge/Rust-1.80%2B-DEA584?style=flat-square&logo=rust&logoColor=black" alt="Rust">
+  <img src="https://img.shields.io/badge/Direct2D-Native-00A4EF?style=flat-square" alt="Direct2D Native">
+  <img src="https://img.shields.io/badge/Binary-~1.5%20MB-2ea043?style=flat-square" alt="~1.5 MB Binary">
   <img src="https://img.shields.io/badge/Streaming-SSE-ff6b6b?style=flat-square" alt="SSE Streaming">
 </p>
 
@@ -70,7 +71,18 @@ Hold **CapsLock**. Type a word. Release. The answer streams onto a transparent o
 
 [<kbd> <br> &nbsp;&nbsp; **⬇️&nbsp; Download for Windows** &nbsp;&nbsp; <br> </kbd>](https://github.com/Networkdog/verbacore/releases/latest)
 
-Pick `VerbaCore-Setup-x.x.x.exe` (installer) or `VerbaCore-x.x.x-portable.zip` (portable, no admin required).
+Pick `VerbaCore-Setup-x.x.x.exe` (installer) or `VerbaCore-x.x.x-portable.zip` (single ~1.5 MB native executable, zero runtime dependencies, no admin required).
+
+Or pull directly from **GitHub Packages**:
+
+```powershell
+# Via ORAS from GitHub Container / OCI Registry (ghcr.io)
+oras pull ghcr.io/networkdog/verbacore:latest
+
+# Or via NuGet from GitHub Packages
+dotnet nuget add source https://nuget.pkg.github.com/Networkdog/index.json -n github
+nuget install VerbaCore -Source github
+```
 
 ### 2. Plug in any AI provider
 
@@ -163,8 +175,8 @@ for tested apps, unsupported surfaces, and regression commands.
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────┐
-│  Low-level keyboard hook  ──▶  CapsLock detector  ──▶  Overlay window   │
-│  (WH_KEYBOARD_LL)              (Hold vs Tap)           (transparent WPF)│
+│  Low-level keyboard hook  ──▶  CapsLock detector  ──▶  Layered Overlay  │
+│  (WH_KEYBOARD_LL thread)       (Hold vs Tap + IME)    (Win32 + Direct2D)│
 │                                                              │          │
 │                                                              ▼          │
 │                                              ┌──────────────────────┐   │
@@ -173,22 +185,21 @@ for tested apps, unsupported surfaces, and regression commands.
 │                                              └──────────┬───────────┘   │
 │                                                         ▼               │
 │  ┌──────────────────────────────────────────────────────────────────┐   │
-│  │  HttpClient  ──▶  SSE stream  ──▶  Utf8JsonReader  ──▶  WPF UI   │   │
-│  │  (zero-alloc parsing, FlowDocument reuse, GPU-driven cursor)     │   │
+│  │  WinHTTP (OS TLS) ──▶ SSE stream ──▶ pulldown-cmark ──▶ DirectWrite│ │
+│  │  (zero runtime bloat, ~1.5 MB exe, ~18 MB private memory)        │   │
 │  └──────────────────────────────────────────────────────────────────┘   │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
-Engineered to be **invisible until you need it**:
+Engineered in **pure native Rust** to be **invisible until you need it**:
 
-- **Zero-alloc SSE parsing** — `Utf8JsonReader` over chunk buffers; no `JsonDocument` per token.
-- **FlowDocument reuse** — streaming `Run` cached so WPF doesn't allocate every 200 ms.
-- **Source-generated JSON** — Settings / History / API DTOs use `JsonSerializerContext` (no reflection).
-- **Composition-thread cursor** — the loading cursor animates on the GPU, not on the dispatcher.
-- **Cached module handle** — keyboard hook reinstall doesn't allocate a `Process` object.
-- **Debounced history I/O** — 500 ms debounce to avoid disk thrash on rapid lookups.
-- **PublishReadyToRun** — AOT precompiled in release builds.
-- **No accidental CAPS** — the hook forces CapsLock back off after every lookup, so your text stays clean.
+- **~1.5 MB native executable** — no .NET runtime, no Electron/WebView2, no bundled Chromium.
+- **~18 MB private memory** — Direct2D SIMD software rasterizer writes directly into a cached 32-bit premultiplied `DIBSection` without loading 50+ MB of 3D GPU driver rings; closing Settings trims its bitmap surface to 0 KB.
+- **OS-native WinHTTP & TLS** — uses Windows `winhttp.dll` (TLS 1.2/1.3, enterprise proxy support, gzip/deflate, instant handle-close cancellation).
+- **Sub-15ms popup readiness** — native HWND reuse + pre-warmed DirectWrite layouts.
+- **Native IMM32 IME** — full Korean Hangul jamo composition, Japanese/Chinese candidate positioning, and Right-Alt/Hangul switching directly on the layered overlay.
+- **Debounced settings/history/cache I/O** — 100% compatible with existing `%AppData%\VerbaCore\` JSON & Windows DPAPI encrypted keys.
+- **No accidental CAPS** — dedicated `AboveNormal`-priority hook thread intercepts CapsLock within `<300ms` and forces CAPS back off after every lookup.
 
 ---
 
@@ -197,8 +208,8 @@ Engineered to be **invisible until you need it**:
 | Provider | Auth | Notes |
 |---|---|---|
 | **OpenAI** | Bearer token | Default. GPT-4o, GPT-4o-mini, o1, o3, o4-mini, GPT-5.x |
-| **Azure OpenAI** | `api-key` header | Endpoint + Deployment Name + API Version |
-| **Microsoft Foundry** | `api-key` or `x-api-key`, by protocol | Resource endpoint + deployment name; Chat Completions or Anthropic Messages |
+| **Azure OpenAI** | `api-key` or **Microsoft Entra ID** (`Bearer` via Service Principal) | Endpoint + Deployment Name + API Version; supports `disableLocalAuth: true` |
+| **Microsoft Foundry** | `api-key` / `x-api-key` or **Microsoft Entra ID** (`Bearer` via Service Principal) | Resource endpoint + deployment name; Chat Completions or Anthropic Messages |
 | **Anthropic** | `x-api-key` | Native Claude API with `content_block_delta` SSE |
 | **Google Gemini** | Bearer token | Via OpenAI-compatible `generativelanguage.googleapis.com` |
 | **OpenRouter** | Bearer token | 100+ models behind a single key |
@@ -238,18 +249,21 @@ Open **Settings** by double-clicking the tray icon, or right-click → **⚙ Set
 
 Switch the provider to **Azure OpenAI** and fill in:
 
+- **Authentication** — **API Key** or **Microsoft Entra ID (Service Principal)** (`Tenant ID`, `Client ID`, DPAPI-encrypted `Client Secret`, and one-click **Test Auth** using OAuth 2.0 `client_credentials` with scope `https://cognitiveservices.azure.com/.default`; assign `Cognitive Services OpenAI User` on the resource/subscription)
 - **Endpoint** — e.g. `https://your-resource.openai.azure.com`
 - **Deployment Name** — your model deployment name *(reuses the Model field)*
 - **API Version** — default `2024-10-21`
 
 ### Microsoft Foundry
 
-Choose **Microsoft Foundry**, enter your resource endpoint (for example,
-`https://your-resource.services.ai.azure.com`), resource API key, and deployment name.
+Choose **Microsoft Foundry**, select **API Key** or **Microsoft Entra ID (Service Principal)**
+(`Tenant ID`, `Client ID`, DPAPI-encrypted `Client Secret`, and **Test Auth** with scope `https://ai.azure.com/.default`;
+assign `Foundry User` or `Cognitive Services User` on the Foundry resource/subscription), and enter your resource
+endpoint (for example, `https://your-resource.services.ai.azure.com`) and deployment name.
 Select **OpenAI Chat Completions** for compatible GPT/DeepSeek/Kimi deployments or
 **Anthropic Messages** for Claude. Leave advanced options at **Model defaults** unless
 the deployed model's documentation requires an override. Model defaults do not mean
-reasoning is disabled. Entra ID-only deployments are not supported by this API-key client.
+reasoning is disabled.
 
 See [Foundry API research and compatibility design](docs/foundry-api-compatibility.md)
 for protocol differences, parameter constraints, migration behavior, and limitations.
@@ -258,95 +272,43 @@ for protocol differences, parameter constraints, migration behavior, and limitat
 
 ## 🛠️ Build From Source
 
-**Prerequisites:** [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0), Windows 10/11.
+**Prerequisites:** [Rust 1.80+](https://rustup.rs/), Windows 10/11 (x64).
 
 ```powershell
 git clone https://github.com/Networkdog/verbacore.git
 cd verbacore
-dotnet run --project src/VerbaCore/VerbaCore.csproj
+cargo run --release --bin VerbaCore
 ```
 
-### API request regression checks
+### Automated contract, UI & parity tests
 
 ```powershell
-dotnet run --project tests/VerbaCore.PopupTests/VerbaCore.PopupTests.csproj -c Release -- --api-requests
+cargo test --release
 ```
 
-Checks all provider protocols, model-default requests, explicit options, SSE errors,
-incomplete responses, cancellation, settings serialization, and cache boundaries using
-fake HTTP handlers. No network, API key, keyboard hooks, or interactive desktop is needed.
+Verifies all 7 provider protocols, model-default requests, explicit reasoning/token/role options,
+preflight rejections, SSE streaming edge cases, HTTP error formatting, cancellation, DPAPI round-trips,
+legacy settings compatibility, 8 cache-key boundaries, prompt/Markdown rules, 4-language localization,
+Office selection contracts, CapsLock hook state machine, and offscreen Direct2D Settings UI renders
+across 4 languages (`ko`, `en`, `ja`, `zh`) and 2 widths (`480`, `760`) with zero network calls or user-file writes.
 
-### Settings UI regression checks
+### Win32 popup, UIA selection, input-hook & performance benchmarks
 
 ```powershell
-dotnet run --project tests/VerbaCore.PopupTests/VerbaCore.PopupTests.csproj -c Release -- --settings
+# Offscreen layered popup reuse, working-set eviction, Markdown render & microbenchmarks
+cargo run --release --bin verbacore-bench -- --offscreen --selection --benchmark
+
+# Dedicated input-hook & mouse-hook isolation probe (exit running VerbaCore first)
+cargo run --release --bin verbacore-bench -- --input-hooks
 ```
-
-Renders the real settings control in an offscreen FluentWindow for four languages and
-two widths, checks option bindings, arbitrary deployment names, and invalid-save
-rejection, and writes temporary PNGs. Does not write user settings or call AI services.
-
-### Quick-tap focus regression
-
-```powershell
-dotnet run --project tests/VerbaCore.PopupTests/VerbaCore.PopupTests.csproj -c Release -- --focus
-```
-
-Requires an unlocked interactive desktop. The isolated probe switches between a
-separate foreground window and the real popup, verifies native/WPF keyboard focus,
-and types a test digit without mouse clicks. It also tests delayed input readiness,
-stale focus requests, cancellation on hide, and the guarded left-Alt recovery pair.
-Windows foreground-lock policy can vary; the probe checks actual focus and key
-delivery rather than assuming a lock request guarantees activation denial.
-No user settings, history, or AI requests are written.
-
-### Popup regression checks
-
-Run on an unlocked Windows desktop:
-
-```powershell
-dotnet run --project tests/VerbaCore.PopupTests/VerbaCore.PopupTests.csproj -c Release
-```
-
-The isolated harness uses synthetic CapsLock events, a separate foreground window, and
-forced working-set eviction. It checks native window reuse, foreground focus, WPF text
-composition, idle preparation, shutdown, and a 250ms first-render-event budget. It does
-not load or save user settings/history, install a keyboard hook, or call an AI API.
-
-For the dedicated input-thread regression, first exit any running VerbaCore instance:
-
-```powershell
-dotnet run --project tests/VerbaCore.PopupTests/VerbaCore.PopupTests.csproj -c Release -- --input-hooks
-```
-
-This separate mode temporarily installs real hooks. It checks 400 repeated CapsLock
-messages, cancellation until physical key release, native Alt/Hangul/IME key routing,
-and mouse delivery while the caller does not pump UI messages. The mouse probe sends
-32 paired one-pixel moves before and after enabling the app's mouse hook; it does not
-click. An interactive desktop is required. Hooks are removed when the test exits.
-
-For a locked or unattended session:
-
-```powershell
-dotnet run --project tests/VerbaCore.PopupTests/VerbaCore.PopupTests.csproj -c Release -- --offscreen
-```
-
-Offscreen mode checks layout, window reuse, idle preparation, hold-text submission to
-a no-network test double, cancellation, stale gesture isolation, and outside-click
-dismissal. It writes a PNG to the temporary directory. `UI-ready` measures dispatched UI preparation; `offscreen-render`
-includes CPU bitmap rasterization. Neither measures pixels reaching the display, so the
-first-render budget and foreground/input checks are explicitly skipped in this mode.
-Real long-idle/resume behavior, physical CapsLock handling, IME composition, and virtual
-desktop switching still require interactive verification. The probe cannot guarantee
-latency under all Windows paging or scheduling conditions.
 
 ### Building the installer
 
 ```powershell
-# 1. Self-contained single-file publish
-dotnet publish src/VerbaCore/VerbaCore.csproj -c Release -r win-x64 `
-  --self-contained true -p:PublishSingleFile=true `
-  -p:IncludeNativeLibrariesForSelfExtract=true -o publish-standalone
+# 1. Build optimized native executable (fat LTO + stripped)
+cargo build --release --bin VerbaCore
+New-Item -ItemType Directory -Force -Path publish-standalone | Out-Null
+Copy-Item target\release\VerbaCore.exe publish-standalone\VerbaCore.exe -Force
 
 # 2. Build installer (requires Inno Setup 6)
 iscc installer.iss
@@ -354,7 +316,7 @@ iscc installer.iss
 
 Output → `installer-output/VerbaCore-Setup-x.x.x.exe`.
 
-> **Tip:** Push a `v*` git tag and GitHub Actions builds & publishes the release for you.
+> **Tip:** Push a `v*` git tag and GitHub Actions builds, tests, publishes to **GitHub Packages** (`ghcr.io` OCI & GitHub NuGet), and creates the GitHub Release automatically.
 
 ---
 
@@ -362,18 +324,17 @@ Output → `installer-output/VerbaCore-Setup-x.x.x.exe`.
 
 | Layer | Technology |
 |---|---|
-| Language | C# 12 / .NET 8 (`net8.0-windows7.0`) |
-| UI | WPF + [WPF-UI 3.x](https://github.com/lepoco/wpfui) (Mica) — settings · raw WPF — overlay |
-| Architecture | MVVM via [CommunityToolkit.Mvvm](https://github.com/CommunityToolkit/dotnet) |
-| DI | `Microsoft.Extensions.DependencyInjection` |
-| AI | `HttpClient` + SSE streaming + `Utf8JsonReader` (7 providers; Chat Completions / Messages) |
-| Markdown | [Markdig.Wpf](https://github.com/Kryptos-FR/markdig.wpf) |
-| Hotkeys | [NHotkey.Wpf](https://github.com/thomaslevesque/NHotkey) |
-| Text grab | COM UIA3 + MSAA/IAccessible2 + Office native object model; clipboard-free |
-| DPI | PerMonitorV2 via `ApplicationHighDpiMode` |
-| Persistence | `System.Text.Json` source-gen + Windows DPAPI |
-| Installer | [Inno Setup 6](https://jrsoftware.org/isinfo.php) |
-| CI/CD | GitHub Actions (auto-release on tag push) |
+| Language | Rust (Edition 2021, `1.80+`, Windows 10/11 `x86_64`) |
+| UI & Graphics | Native Win32 + Direct2D (`ID2D1DCRenderTarget` SIMD software rasterizer + `UpdateLayeredWindow`) + DirectWrite (Color Font/Emoji) + DWM Mica |
+| IME | Native Win32 IMM32 (`WM_IME_COMPOSITION` live composition & candidate positioning) |
+| AI & HTTP | Windows `WinHTTP` (`winhttp.dll` OS TLS 1.2/1.3, proxy, gzip/deflate) + SSE streaming (7 providers; Chat Completions / Messages) |
+| Markdown | [`pulldown-cmark`](https://github.com/pulldown-cmark/pulldown-cmark) + custom DirectWrite rich block/span layout |
+| Hooks & Hotkeys | Dedicated `WH_KEYBOARD_LL` / `WH_MOUSE_LL` thread + Win32 `RegisterHotKey` |
+| Text grab | COM UIA3 + MSAA/IAccessible2 + Office native `OBJID_NATIVEOM` `IDispatch`; clipboard-free |
+| DPI | PerMonitorV2 (`SetProcessDpiAwarenessContext` + application manifest) |
+| Persistence | `serde` / `serde_json` + Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`) |
+| Installer & Packages | [Inno Setup 6](https://jrsoftware.org/isinfo.php) + GitHub Packages (`ghcr.io` OCI & NuGet) |
+| CI/CD | GitHub Actions (`ci.yml` + `release.yml`) |
 
 ---
 
@@ -381,42 +342,27 @@ Output → `installer-output/VerbaCore-Setup-x.x.x.exe`.
 <summary><h2 style="display:inline-block">📁 Project Structure</h2></summary>
 
 ```
-src/VerbaCore/
-├── App.xaml(.cs)              # DI, tray icon, CapsLock hook setup
-├── OverlayWindow.xaml(.cs)    # Transparent fullscreen overlay (input & results)
-├── SettingsWindow.xaml(.cs)   # FluentWindow (Mica) — settings + history
-├── GlobalUsings.cs            # WPF / WinForms namespace conflict resolution
-├── app.manifest               # PerMonitorV2 DPI awareness
-├── Services/
-│   ├── CapsLockService.cs     # Low-level keyboard hook (WH_KEYBOARD_LL)
-│   ├── OpenAiService.cs       # 7-provider protocol-aware requests + SSE parsing
-│   ├── PromptBuilder.cs       # Mode-specific prompts + AutoMode selection
-│   ├── SettingsService.cs     # JSON + DPAPI (source-generated)
-│   ├── HistoryService.cs      # 200-item history + debounced save
-│   ├── HotkeyService.cs       # NHotkey global hotkey lifecycle
-│   ├── CursorTextService.cs   # Captured-window selected text, MTA worker and cancellation
-│   ├── OfficeSelectionReader.cs # Native Office document/cell/text selections
-│   └── AccessibleSelectionReader.cs # MSAA/IAccessible2 selected ranges
-├── Models/
-│   ├── AppSettings.cs         # Settings + enums
-│   ├── AppJsonContext.cs      # System.Text.Json source-gen contexts
-│   ├── LookupResult.cs        # Lookup result + LookupMode enum
-│   └── LookupHistory.cs       # History item model
-├── ViewModels/                # SettingsViewModel, HistoryViewModel
-├── Views/                     # SettingsView, HistoryView (UserControls)
-└── Helpers/
-    ├── NativeMethods.cs       # Win32 P/Invoke + CachedModuleHandle
-    ├── UIA3Interop.cs         # COM UIA3 interop definitions
-    ├── SelectionInterop.cs    # Window/focus capture, native OM and IAccessible2 interop
-    └── Converters.cs          # XAML value converters
-
-  tests/VerbaCore.PopupTests/
-  ├── VerbaCore.PopupTests.csproj # Standalone Windows popup regression harness
-  └── Program.cs                 # Popup, API contract, settings UI, and cache regression checks
-
-  docs/
-  ├── foundry-api-compatibility.md # API research, settings, and compatibility boundaries
-  └── selected-text-compatibility.md # Clipboard-free selection support and validation
+verbacore/
+├── Cargo.toml                  # Rust manifest & release LTO/strip profile
+├── build.rs                    # Icon, PerMonitorV2 manifest & PE metadata embedding
+├── installer.iss               # Inno Setup 6 installer script
+├── packaging/
+│   └── VerbaCore.nuspec        # GitHub Packages NuGet specification
+├── src/
+│   ├── main.rs                 # Tray host, single-instance guard, DPI & auto-update loop
+│   ├── lib.rs                  # Crate exports
+│   ├── models.rs               # Settings, History, Cache, LookupResult & UpdateInfo DTOs
+│   ├── i18n.rs                 # Static ko / en / zh / ja localization tables
+│   ├── bin/
+│   │   └── verbacore_bench.rs  # Win32 popup, UIA selection, hook & microbenchmark harness
+│   ├── services/               # DPAPI, Settings, History, Cache, Prompt, Markdown, WinHTTP, AI, Updater
+│   ├── platform/               # Win32 helpers, CapsLock/Mouse hooks, Hotkey, UIA3/Office/IA2 selection
+│   └── ui/                     # Direct2D/DirectWrite engine, OverlayWindow, SettingsWindow, TrayIcon
+├── tests/
+│   └── parity_and_contracts.rs # Offline API, SSE, DPAPI, cache, i18n & Direct2D UI regression suite
+└── docs/
+    ├── foundry-api-compatibility.md
+    └── selected-text-compatibility.md
 ```
 
 </details>
@@ -446,7 +392,7 @@ Yes — pick the <b>Custom</b> provider and point it at Ollama, LM Studio, llama
 <details>
 <summary><b>How heavy is it?</b></summary>
 <br>
-A single ~60 MB self-contained executable. Idle, it costs you essentially nothing — just a low-level keyboard hook and a tray icon. No background polling, no telemetry, no auto-update phoning home.
+A single <b>~1.5 MB</b> native Rust executable with zero external runtime dependencies. Idle in the tray, it uses ~18 MB of private commit memory and 0% CPU — just a low-level keyboard hook and a tray icon. No background polling, no telemetry.
 </details>
 
 <details>
@@ -495,8 +441,9 @@ cd verbacore
 # 2. Branch
 git checkout -b feature/your-amazing-idea
 
-# 3. Build
-dotnet run --project src/VerbaCore/VerbaCore.csproj
+# 3. Build & test
+cargo test --release
+cargo run --release --bin VerbaCore
 
 # 4. Open a PR — describe what & why
 ```
@@ -527,10 +474,9 @@ Copyright © 2025–2026 **Networkdog**.
 
 Built on the shoulders of great open source:
 
-- [WPF-UI](https://github.com/lepoco/wpfui) — Fluent Design controls for WPF
-- [CommunityToolkit.Mvvm](https://github.com/CommunityToolkit/dotnet) — Modern MVVM toolkit
-- [Markdig.Wpf](https://github.com/Kryptos-FR/markdig.wpf) — Markdown rendering for WPF
-- [NHotkey](https://github.com/thomaslevesque/NHotkey) — Global hotkey management
+- [`windows-rs`](https://github.com/microsoft/windows-rs) — Official Rust bindings for Windows Win32, Direct2D, DirectWrite, WinHTTP, UIA3, and DPAPI
+- [`pulldown-cmark`](https://github.com/pulldown-cmark/pulldown-cmark) — Fast CommonMark & GFM pull parser
+- [`serde`](https://github.com/serde-rs/serde) — Compile-time JSON serialization
 - [Inno Setup](https://jrsoftware.org/isinfo.php) — Windows installer toolchain
 
 <div align="center">
