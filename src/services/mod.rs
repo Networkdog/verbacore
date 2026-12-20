@@ -1,4 +1,5 @@
 pub mod ai;
+pub mod azcli;
 pub mod cache;
 pub mod dpapi;
 pub mod history;

@@ -107,7 +107,7 @@ That's it. The overlay fades in, the AI streams its answer, and the overlay fade
 <tr>
   <td align="center" width="33%">
     <h4>📖 Dictionary</h4>
-    Etymology storytelling, IPA, phonetic guide, synonyms, antonyms, real-world usage examples.
+    Etymology storytelling, IPA, phonetic guide, a concise meaning and nuance note, and real-world usage examples — kept short so the first words appear in about a quarter of a second.
   </td>
   <td align="center" width="33%">
     <h4>🔄 Translate</h4>
@@ -157,13 +157,15 @@ for tested apps, unsupported surfaces, and regression commands.
 
 - **🌍 15 languages** — English, Korean, Japanese, Chinese (Simplified & Traditional), Spanish, French, German, Portuguese, Russian, Arabic, Italian, Dutch, Vietnamese, Thai, Indonesian.
 - **🎨 Native Fluent UI** — Dark / Light / System theme with **Mica** backdrop, auto-tracking Windows.
-- **📐 9-point overlay positioning** × 3 size presets — pin the popup wherever fits your workflow.
+- **📐 Stable overlay sizing** — Small / Medium / Large use 30% / 40% / 50% of the primary display's physical width and height, independent of the selected monitor's DPI. Smaller work areas shrink the popup proportionally only when needed.
+- **🖥️ Monitor selection** — choose the primary monitor, the active window's monitor (default), or the mouse pointer's monitor; all support 9-point positioning within the selected monitor's work area.
 - **🖋️ Typography system** — UI Font, Content Font, and Code Font defined once and shared everywhere.
 - **📊 Rich Markdown rendering** — headings, code blocks, blockquotes, lists, tables — all theme-aware.
 - **📋 Searchable history** — last 200 lookups, copyable, deletable, re-queryable.
 - **🧠 Model-default requests** — no model-name guessing or fixed `temperature`; explicit protocol, reasoning, role, and token options for Foundry and other providers.
+- **🔑 Keyless Azure sign-in** — for Azure OpenAI and Microsoft Foundry, use Microsoft Entra ID instead of an API key: a Service Principal, or the account you already signed in with `az login` (no secret stored; cancellable, cached, warmed up in the background when the popup opens, and RBAC-controlled per user or group).
 - **🚀 Start with Windows** — opt-in, registry-based, instant.
-- **🖥️ Per-Monitor V2 DPI** — crisp on high-DPI laptops *and* mixed-DPI monitor setups.
+- **🖥️ Per-Monitor V2 DPI** — text and controls follow the destination monitor's DPI without multiplying the overlay's size; DPI, resolution, and work-area changes refresh its placement. The SettingsPanel also rescales when moved between different-DPI monitors.
 - **🔒 Single-instance Mutex** — never two copies of the hook fighting.
 - **⚡ Live settings** — theme, hotkey, autostart all apply without restart.
 - **✂️ Smart input compaction** — in Translate mode, the input shrinks to a one-line summary so the answer takes center stage.
@@ -208,8 +210,8 @@ Engineered in **pure native Rust** to be **invisible until you need it**:
 | Provider | Auth | Notes |
 |---|---|---|
 | **OpenAI** | Bearer token | Default. GPT-4o, GPT-4o-mini, o1, o3, o4-mini, GPT-5.x |
-| **Azure OpenAI** | `api-key` or **Microsoft Entra ID** (`Bearer` via Service Principal) | Endpoint + Deployment Name + API Version; supports `disableLocalAuth: true` |
-| **Microsoft Foundry** | `api-key` / `x-api-key` or **Microsoft Entra ID** (`Bearer` via Service Principal) | Resource endpoint + deployment name; Chat Completions or Anthropic Messages |
+| **Azure OpenAI** | `api-key` or **Microsoft Entra ID** (`Bearer` via Service Principal or your `az login` session) | Endpoint + Deployment Name + API Version; supports `disableLocalAuth: true` |
+| **Microsoft Foundry** | `api-key` / `x-api-key` or **Microsoft Entra ID** (`Bearer` via Service Principal or your `az login` session) | Resource endpoint + deployment name; Chat Completions or Anthropic Messages |
 | **Anthropic** | `x-api-key` | Native Claude API with `content_block_delta` SSE |
 | **Google Gemini** | Bearer token | Via OpenAI-compatible `generativelanguage.googleapis.com` |
 | **OpenRouter** | Bearer token | 100+ models behind a single key |
@@ -249,16 +251,18 @@ Open **Settings** by double-clicking the tray icon, or right-click → **⚙ Set
 
 Switch the provider to **Azure OpenAI** and fill in:
 
-- **Authentication** — **API Key** or **Microsoft Entra ID (Service Principal)** (`Tenant ID`, `Client ID`, DPAPI-encrypted `Client Secret`, and one-click **Test Auth** using OAuth 2.0 `client_credentials` with scope `https://cognitiveservices.azure.com/.default`; assign `Cognitive Services OpenAI User` on the resource/subscription)
+- **Authentication** — **API Key**, **Microsoft Entra ID (Service Principal)** (`Tenant ID`, `Client ID`, DPAPI-encrypted `Client Secret`, and one-click **Test Auth** using OAuth 2.0 `client_credentials` with scope `https://cognitiveservices.azure.com/.default`; assign `Cognitive Services OpenAI User` on the resource/subscription), or **Microsoft Entra ID (Azure CLI sign-in)** (no secret stored: VerbaCore asks the installed Azure CLI for a token of the account you signed in with `az login`; optional `Tenant ID`; **Test Auth** runs `az account get-access-token`; assign `Cognitive Services OpenAI User` to that user or to a security group they belong to)
 - **Endpoint** — e.g. `https://your-resource.openai.azure.com`
 - **Deployment Name** — your model deployment name *(reuses the Model field)*
 - **API Version** — default `2024-10-21`
 
 ### Microsoft Foundry
 
-Choose **Microsoft Foundry**, select **API Key** or **Microsoft Entra ID (Service Principal)**
+Choose **Microsoft Foundry**, select **API Key**, **Microsoft Entra ID (Service Principal)**
 (`Tenant ID`, `Client ID`, DPAPI-encrypted `Client Secret`, and **Test Auth** with scope `https://ai.azure.com/.default`;
-assign `Foundry User` or `Cognitive Services User` on the Foundry resource/subscription), and enter your resource
+assign `Foundry User` or `Cognitive Services User` on the Foundry resource/subscription), or
+**Microsoft Entra ID (Azure CLI sign-in)** (token for `https://ai.azure.com` from your `az login` session, no secret stored;
+a Foundry resource also accepts `Cognitive Services OpenAI User` for GPT deployments), and enter your resource
 endpoint (for example, `https://your-resource.services.ai.azure.com`) and deployment name.
 Select **OpenAI Chat Completions** for compatible GPT/DeepSeek/Kimi deployments or
 **Anthropic Messages** for Claude. Leave advanced options at **Model defaults** unless
@@ -288,6 +292,7 @@ cargo test --release
 
 Verifies all 7 provider protocols, model-default requests, explicit reasoning/token/role options,
 preflight rejections, SSE streaming edge cases, HTTP error formatting, cancellation, DPAPI round-trips,
+Entra ID token flows (Service Principal and Azure CLI sign-in, including fake `az.cmd` process launch, timeout, cancellation, and process-tree termination),
 legacy settings compatibility, 8 cache-key boundaries, prompt/Markdown rules, 4-language localization,
 Office selection contracts, CapsLock hook state machine, and offscreen Direct2D Settings UI renders
 across 4 languages (`ko`, `en`, `ja`, `zh`) and 2 widths (`480`, `760`) with zero network calls or user-file writes.
@@ -327,7 +332,7 @@ Output → `installer-output/VerbaCore-Setup-x.x.x.exe`.
 | Language | Rust (Edition 2021, `1.80+`, Windows 10/11 `x86_64`) |
 | UI & Graphics | Native Win32 + Direct2D (`ID2D1DCRenderTarget` SIMD software rasterizer + `UpdateLayeredWindow`) + DirectWrite (Color Font/Emoji) + DWM Mica |
 | IME | Native Win32 IMM32 (`WM_IME_COMPOSITION` live composition & candidate positioning) |
-| AI & HTTP | Windows `WinHTTP` (`winhttp.dll` OS TLS 1.2/1.3, proxy, gzip/deflate) + SSE streaming (7 providers; Chat Completions / Messages) |
+| AI & HTTP | Windows `WinHTTP` (`winhttp.dll` OS TLS 1.2/1.3, proxy, gzip/deflate) + SSE streaming (7 providers; Chat Completions / Messages); Azure OpenAI / Foundry auth by API key, Entra ID Service Principal (`client_credentials`), or Entra ID Azure CLI sign-in (`az account get-access-token`) |
 | Markdown | [`pulldown-cmark`](https://github.com/pulldown-cmark/pulldown-cmark) + custom DirectWrite rich block/span layout |
 | Hooks & Hotkeys | Dedicated `WH_KEYBOARD_LL` / `WH_MOUSE_LL` thread + Win32 `RegisterHotKey` |
 | Text grab | COM UIA3 + MSAA/IAccessible2 + Office native `OBJID_NATIVEOM` `IDispatch`; clipboard-free |
@@ -355,7 +360,7 @@ verbacore/
 │   ├── i18n.rs                 # Static ko / en / zh / ja localization tables
 │   ├── bin/
 │   │   └── verbacore_bench.rs  # Win32 popup, UIA selection, hook & microbenchmark harness
-│   ├── services/               # DPAPI, Settings, History, Cache, Prompt, Markdown, WinHTTP, AI, Updater
+│   ├── services/               # DPAPI, Settings, History, Cache, Prompt, Markdown, WinHTTP, AI, Azure CLI token source, Updater
 │   ├── platform/               # Win32 helpers, CapsLock/Mouse hooks, Hotkey, UIA3/Office/IA2 selection
 │   └── ui/                     # Direct2D/DirectWrite engine, OverlayWindow, SettingsWindow, TrayIcon
 ├── tests/

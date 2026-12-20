@@ -1,19 +1,24 @@
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use verbacore::i18n::{LocalizationService, ALL_STRING_KEYS};
 use verbacore::models::{
     ApiProvider, AppSettings, AzureAuthMode, InferenceProtocol, InstructionRole, LookupMode,
-    OutputTokenParameter, ReasoningMode, UiLanguage,
+    OutputTokenParameter, OverlayMonitor, OverlayPosition, OverlaySize, ReasoningMode, UiLanguage,
 };
 use verbacore::platform::hooks::CapsLockService;
 use verbacore::platform::uia::{
     normalize_selected_text, read_excel_from_model, read_powerpoint_from_model,
     read_word_from_model, OfficeObjectModel,
 };
+use verbacore::platform::win32::{overlay_rect, MonitorGeometry};
 use verbacore::services::ai::{AiError, HttpTransport, OpenAiService};
+use verbacore::services::azcli::{
+    parse_token_output, AzureCliClient, AzureCliError, AzureCliToken, AzureCliTokenSource,
+};
 use verbacore::services::cache::LookupCacheService;
 use verbacore::services::dpapi;
 use verbacore::services::history::HistoryService;
@@ -26,7 +31,233 @@ use verbacore::services::updater::is_newer;
 use verbacore::services::winhttp::{CancelToken, HttpError};
 use verbacore::ui::d2d::D2dEngine;
 use verbacore::ui::settings_window::{render_settings_offscreen, SettingsViewModel};
+use windows::Win32::Foundation::RECT;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+
+#[test]
+fn overlay_geometry_keeps_primary_ratios_across_monitors_and_dpi() {
+    let primary = MonitorGeometry {
+        bounds: RECT {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2160,
+        },
+        work: RECT {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2080,
+        },
+    };
+    let secondary = MonitorGeometry {
+        bounds: RECT {
+            left: -2560,
+            top: -300,
+            right: 0,
+            bottom: 1140,
+        },
+        work: RECT {
+            left: -2500,
+            top: -300,
+            right: 0,
+            bottom: 1100,
+        },
+    };
+    for (preset, expected) in [
+        (OverlaySize::Small, (1152, 648)),
+        (OverlaySize::Medium, (1536, 864)),
+        (OverlaySize::Large, (1920, 1080)),
+    ] {
+        for target in [primary, secondary] {
+            for dpi in [1.0, 1.25, 1.5, 2.0, 2.5] {
+                let rect =
+                    overlay_rect(primary, target, preset, OverlayPosition::CenterCenter, dpi);
+                assert_eq!((rect.right - rect.left, rect.bottom - rect.top), expected);
+                assert!(rect.left >= target.work.left && rect.right <= target.work.right);
+                assert!(rect.top >= target.work.top && rect.bottom <= target.work.bottom);
+            }
+        }
+    }
+    let changed_primary = MonitorGeometry {
+        bounds: RECT {
+            right: 2560,
+            bottom: 1440,
+            ..primary.bounds
+        },
+        ..primary
+    };
+    let rect = overlay_rect(
+        changed_primary,
+        secondary,
+        OverlaySize::Medium,
+        OverlayPosition::CenterCenter,
+        2.0,
+    );
+    assert_eq!(
+        (rect.right - rect.left, rect.bottom - rect.top),
+        (1024, 576)
+    );
+}
+
+#[test]
+fn overlay_geometry_fits_small_work_areas_and_all_nine_positions() {
+    let primary = MonitorGeometry {
+        bounds: RECT {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2160,
+        },
+        work: RECT {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2080,
+        },
+    };
+    let target = MonitorGeometry {
+        bounds: RECT {
+            left: -1280,
+            top: -1024,
+            right: 0,
+            bottom: 0,
+        },
+        work: RECT {
+            left: -1230,
+            top: -1000,
+            right: -30,
+            bottom: -40,
+        },
+    };
+    for position in 0..9 {
+        let rect = overlay_rect(
+            primary,
+            target,
+            OverlaySize::Large,
+            OverlayPosition::from_i32(position),
+            2.0,
+        );
+        assert_eq!(
+            (rect.right - rect.left, rect.bottom - rect.top),
+            (1120, 630)
+        );
+        assert!(rect.left >= target.work.left + 40 && rect.right <= target.work.right - 40);
+        assert!(rect.top >= target.work.top + 40 && rect.bottom <= target.work.bottom - 40);
+        match position % 3 {
+            0 => assert_eq!(rect.left, target.work.left + 40),
+            2 => assert_eq!(rect.right, target.work.right - 40),
+            _ => assert_eq!(rect.left, target.work.left + 40),
+        }
+        match position / 3 {
+            0 => assert_eq!(rect.top, target.work.top + 40),
+            2 => assert_eq!(rect.bottom, target.work.bottom - 40),
+            _ => assert_eq!(rect.top, target.work.top + (960 - 630) / 2),
+        }
+    }
+    let smaller_primary = MonitorGeometry {
+        bounds: RECT {
+            right: 1920,
+            bottom: 1080,
+            ..primary.bounds
+        },
+        ..primary
+    };
+    for position in 0..9 {
+        let rect = overlay_rect(
+            smaller_primary,
+            target,
+            OverlaySize::Large,
+            OverlayPosition::from_i32(position),
+            1.25,
+        );
+        assert_eq!((rect.right - rect.left, rect.bottom - rect.top), (960, 540));
+        let expected_x = match position % 3 {
+            0 => target.work.left + 25,
+            2 => target.work.right - 25 - 960,
+            _ => target.work.left + (1200 - 960) / 2,
+        };
+        let expected_y = match position / 3 {
+            0 => target.work.top + 25,
+            2 => target.work.bottom - 25 - 540,
+            _ => target.work.top + (960 - 540) / 2,
+        };
+        assert_eq!((rect.left, rect.top), (expected_x, expected_y));
+    }
+    let shallow = MonitorGeometry {
+        work: RECT {
+            bottom: -600,
+            ..target.work
+        },
+        ..target
+    };
+    let rect = overlay_rect(
+        primary,
+        shallow,
+        OverlaySize::Large,
+        OverlayPosition::CenterCenter,
+        2.0,
+    );
+    assert_eq!(rect.bottom - rect.top, 320);
+    assert_eq!(rect.right - rect.left, 569);
+    let tiny = MonitorGeometry {
+        bounds: RECT {
+            left: 0,
+            top: 0,
+            right: 1,
+            bottom: 1,
+        },
+        work: RECT {
+            left: 0,
+            top: 0,
+            right: 1,
+            bottom: 1,
+        },
+    };
+    let rect = overlay_rect(
+        primary,
+        tiny,
+        OverlaySize::Large,
+        OverlayPosition::BottomRight,
+        3.0,
+    );
+    assert_eq!((rect.left, rect.top, rect.right, rect.bottom), (0, 0, 1, 1));
+}
+
+#[test]
+fn overlay_monitor_settings_preserve_legacy_json_and_round_trip_choices() {
+    let legacy: AppSettings = serde_json::from_str(
+        r#"{"overlaySize":2,"popupPosition":8,"windowWidth":520,"windowHeight":680}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy.overlay_monitor, OverlayMonitor::Foreground);
+    assert_eq!(legacy.overlay_size, OverlaySize::Large);
+    assert_eq!((legacy.window_width, legacy.window_height), (520.0, 680.0));
+    let settings = Arc::new(SettingsService::in_memory());
+    let loc = Arc::new(LocalizationService::default());
+    let mut vm = SettingsViewModel::new(
+        Arc::clone(&settings),
+        Arc::clone(&loc),
+        LookupCacheService::in_memory(Arc::clone(&settings)),
+        Arc::new(HistoryService::in_memory()),
+    );
+    for (monitor, name) in [
+        (OverlayMonitor::Primary, "Primary"),
+        (OverlayMonitor::Foreground, "Foreground"),
+        (OverlayMonitor::Cursor, "Cursor"),
+    ] {
+        vm.overlay_monitor = monitor;
+        vm.save_settings().unwrap();
+        vm.overlay_monitor = OverlayMonitor::Invalid(-1);
+        vm.load_from_settings();
+        assert_eq!(vm.overlay_monitor, monitor);
+        let json = serde_json::to_value(settings.get()).unwrap();
+        assert_eq!(json["overlayMonitor"], monitor.to_i32());
+        let by_name: AppSettings =
+            serde_json::from_value(serde_json::json!({"overlayMonitor":name})).unwrap();
+        assert_eq!(by_name.overlay_monitor, monitor);
+    }
+}
 
 #[derive(Default)]
 struct RecordedRequest {
@@ -883,6 +1114,45 @@ fn settings_dpapi_and_cache_boundaries_parity() {
 }
 
 #[test]
+fn lookup_prompts_stay_lean_and_keep_the_output_contract() {
+    let builder = PromptBuilder;
+
+    // The UI shows the input as the title; a native-language input is explained through its
+    // foreign-language equivalent; the template fixes the layout the overlay renders.
+    let dictionary = builder.build("그리움", LookupMode::Dictionary, "Korean", "English");
+    for needle in [
+        "[Input Word]: 그리움",
+        "begin with a `## <that word>` line",
+        "Never repeat the input as a title",
+        "Wrap IPA and phonetic spelling in backticks",
+        "> 📌 **{source word or roots}**",
+        "{phonetic in Korean script}",
+        "---\n\n## 활용 예시\n* **{example in English}** — {Korean translation}",
+    ] {
+        assert!(
+            dictionary.contains(needle),
+            "missing {needle:?} in:\n{dictionary}"
+        );
+    }
+
+    let assist = builder.build("SELECT 1;", LookupMode::Assist, "Korean", "English");
+    assert!(assist.contains("`### 💡 <short title>`"), "{assist}");
+    assert!(
+        assist.ends_with("[Input Text]\n```\nSELECT 1;\n```"),
+        "{assist}"
+    );
+
+    for mode in [LookupMode::Dictionary, LookupMode::Assist] {
+        let system = builder.get_system_message(mode, "Korean", "English");
+        assert!(system.contains("never wrapped in a code fence"), "{system}");
+    }
+
+    // Prompt length drives time to first token (about 0.2 s at ~300 tokens versus 0.95 s at ~1,000)
+    assert!(dictionary.chars().count() < 1_200, "{dictionary}");
+    assert!(assist.chars().count() < 500, "{assist}");
+}
+
+#[test]
 fn prompt_markdown_updater_and_i18n_parity() {
     assert_eq!(
         PromptBuilder::auto_select_mode("serendipity"),
@@ -1195,6 +1465,22 @@ fn settings_offscreen_render_4_languages_and_state_transitions() {
                 std::env::temp_dir().join(format!("VerbaCore-rust-settings-{code}-{width}.png"));
             surface.save_png(&out_png).unwrap();
             assert!(out_png.is_file());
+        }
+        for (monitor, size) in [
+            (OverlayMonitor::Primary, OverlaySize::Small),
+            (OverlayMonitor::Foreground, OverlaySize::Medium),
+            (OverlayMonitor::Cursor, OverlaySize::Large),
+        ] {
+            vm.overlay_monitor = monitor;
+            vm.overlay_size = size;
+            let (_, metrics) = render_settings_offscreen(&d2d, &mut vm, 480, 900, true).unwrap();
+            for m in metrics {
+                assert!(
+                    m.left >= -1.0 && m.right <= m.view_width + 1.0,
+                    "Label overflowed in {code}: {}",
+                    m.text
+                );
+            }
         }
     }
 }
@@ -1628,4 +1914,979 @@ fn entra_service_principal_auth_token_cache_dpapi_and_ui_parity() {
             }
         }
     }
+}
+
+fn fake_jwt(claims: &str) -> String {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+    format!(
+        "{}.{}.signature",
+        URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#),
+        URL_SAFE_NO_PAD.encode(claims)
+    )
+}
+
+fn unique_temp_dir(tag: &str) -> std::path::PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "verbacore-{tag}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn write_fake_az(dir: &std::path::Path, name: &str, script: &str) -> std::path::PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, script.replace('\n', "\r\n")).unwrap();
+    path
+}
+
+/// Writes an `az` stand-in whose nested `cmd` and `ping` descendants create `alive-<tag>.txt`
+/// two seconds after launch unless the whole process tree is terminated first.
+fn write_slow_az(dir: &std::path::Path, tag: &str, finish_quickly: bool) -> std::path::PathBuf {
+    write_fake_az(
+        dir,
+        &format!("child-{tag}.cmd"),
+        &format!("@echo off\nping -n 3 127.0.0.1 >nul\necho alive>\"%~dp0alive-{tag}.txt\"\n"),
+    );
+    let linger = if finish_quickly {
+        ""
+    } else {
+        "ping -n 30 127.0.0.1 >nul\n"
+    };
+    write_fake_az(
+        dir,
+        &format!("az-{tag}.cmd"),
+        &format!(
+            "@echo off\ncmd /c call \"%~dp0child-{tag}.cmd\"\n{linger}echo {{\"accessToken\":\"late\",\"expires_on\":4102444800}}\n"
+        ),
+    )
+}
+
+struct MockAzureCliSource {
+    calls: Mutex<Vec<(String, Option<String>)>>,
+    queued: Mutex<std::collections::VecDeque<Result<AzureCliToken, AzureCliError>>>,
+    issued: AtomicUsize,
+    cancel_while_running: std::sync::atomic::AtomicBool,
+    delay_ms: AtomicU64,
+}
+
+impl MockAzureCliSource {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::new(Vec::new()),
+            queued: Mutex::new(std::collections::VecDeque::new()),
+            issued: AtomicUsize::new(0),
+            cancel_while_running: std::sync::atomic::AtomicBool::new(false),
+            delay_ms: AtomicU64::new(0),
+        })
+    }
+
+    fn queue(&self, outcome: Result<AzureCliToken, AzureCliError>) {
+        self.queued.lock().unwrap().push_back(outcome);
+    }
+
+    fn queue_token(&self, token: &str, expires_in_secs: u64) {
+        self.queue(Ok(AzureCliToken {
+            access_token: token.to_string(),
+            expires_in_secs,
+        }));
+    }
+
+    fn calls(&self) -> Vec<(String, Option<String>)> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.lock().unwrap().len()
+    }
+}
+
+impl AzureCliTokenSource for MockAzureCliSource {
+    fn access_token(
+        &self,
+        resource: &str,
+        tenant: Option<&str>,
+        cancel: &CancelToken,
+    ) -> Result<AzureCliToken, AzureCliError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((resource.to_string(), tenant.map(str::to_string)));
+        if cancel.is_cancelled() {
+            return Err(AzureCliError::Cancelled);
+        }
+        if self.cancel_while_running.load(Ordering::SeqCst) {
+            cancel.cancel();
+        }
+        let delay = self.delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+        if let Some(outcome) = self.queued.lock().unwrap().pop_front() {
+            return outcome;
+        }
+        let serial = self.issued.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(AzureCliToken {
+            access_token: format!("cli-token-{serial}"),
+            expires_in_secs: 3600,
+        })
+    }
+}
+
+type AzureCliHarness = (
+    Arc<OpenAiService>,
+    Arc<MockEntraAndInferenceTransport>,
+    Arc<MockAzureCliSource>,
+    Arc<SettingsService>,
+);
+
+/// Azure OpenAI service in Azure CLI sign-in mode whose HTTP and Azure CLI sides are both mocked.
+fn azure_cli_service(configure: impl FnOnce(&mut AppSettings)) -> AzureCliHarness {
+    let transport = MockEntraAndInferenceTransport::new();
+    let cli = MockAzureCliSource::new();
+    let settings = Arc::new(SettingsService::in_memory());
+    settings.update(|s| {
+        s.provider = ApiProvider::AzureOpenAI;
+        s.azure_auth_mode = AzureAuthMode::EntraAzureCli;
+        s.azure_endpoint = "https://sample-aoai.cognitiveservices.azure.com".to_string();
+        s.azure_api_version = "2024-10-21".to_string();
+        s.model = "gpt-5.4-mini".to_string();
+        configure(s);
+    });
+    let svc = OpenAiService::with_transport_and_azure_cli(
+        transport.clone(),
+        cli.clone(),
+        Arc::clone(&settings),
+    );
+    (svc, transport, cli, settings)
+}
+
+fn dictionary_lookup(svc: &OpenAiService, cancel: &CancelToken) -> Result<String, AiError> {
+    svc.get_completion("hello", LookupMode::Dictionary, "Korean", "English", cancel)
+}
+
+fn bearer_of(call: &EntraRecordedCall) -> Option<&str> {
+    call.headers
+        .iter()
+        .find(|(k, _)| k == "Authorization")
+        .map(|(_, v)| v.as_str())
+}
+
+fn has_header(call: &EntraRecordedCall, name: &str) -> bool {
+    call.headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case(name))
+}
+
+#[test]
+fn azure_cli_token_output_parsing_contract() {
+    const NOW: u64 = 1_000_000;
+    const SECRET: &str = "SECRET-ACCESS-TOKEN-VALUE";
+
+    let pretty = r#"{
+  "accessToken": "SECRET-ACCESS-TOKEN-VALUE",
+  "expiresOn": "2026-12-24 21:30:00.000000",
+  "expires_on": 1000100,
+  "tenant": "11111111-1111-1111-1111-111111111111",
+  "tokenType": "Bearer"
+}
+"#;
+    let token = parse_token_output(pretty, NOW).unwrap();
+    assert_eq!(token.access_token, SECRET);
+    assert_eq!(token.expires_in_secs, 100);
+    let debug = format!("{token:?}");
+    assert!(!debug.contains(SECRET), "{debug}");
+    assert!(debug.contains("<redacted>"), "{debug}");
+
+    // expires_on may be a numeric string, a UTF-8 BOM and CLI warnings may precede the JSON
+    let by_string = parse_token_output(r#"{"accessToken":"t","expires_on":"1000200"}"#, NOW);
+    assert_eq!(by_string.unwrap().expires_in_secs, 200);
+    let noisy = "\u{feff}WARNING: A new Azure CLI version is available.\n{\"accessToken\":\"t\",\"expires_on\":1000300}\n";
+    assert_eq!(parse_token_output(noisy, NOW).unwrap().expires_in_secs, 300);
+
+    // Without expires_on the JWT exp claim is used; an already expired token reports zero seconds
+    let jwt = fake_jwt(r#"{"exp":1003600,"oid":"x"}"#);
+    let from_jwt = parse_token_output(&format!(r#"{{"accessToken":"{jwt}"}}"#), NOW).unwrap();
+    assert_eq!(from_jwt.expires_in_secs, 3600);
+    let expired = parse_token_output(r#"{"accessToken":"t","expires_on":900}"#, NOW).unwrap();
+    assert_eq!(expired.expires_in_secs, 0);
+
+    // Failures never echo the output because it carries the access token
+    let failures = [
+        ("", "no JSON"),
+        ("WARNING: please sign in", "no JSON"),
+        ("{ not json }", "unreadable"),
+        (r#"{"expires_on":1000100}"#, "accessToken"),
+        (
+            r#"{"accessToken":"   ","expires_on":1000100}"#,
+            "accessToken",
+        ),
+        (r#"{"accessToken":"SECRET-ACCESS-TOKEN-VALUE"}"#, "expiry"),
+        (
+            r#"{"accessToken":"SECRET-ACCESS-TOKEN-VALUE","expires_on":0}"#,
+            "expiry",
+        ),
+        (
+            r#"{"accessToken":"SECRET-ACCESS-TOKEN-VALUE","expires_on":"soon"}"#,
+            "expiry",
+        ),
+    ];
+    for (stdout, expected) in failures {
+        match parse_token_output(stdout, NOW) {
+            Err(AzureCliError::Parse(message)) => {
+                assert!(message.contains(expected), "{stdout:?} -> {message}");
+                assert!(!message.contains(SECRET), "{message}");
+            }
+            other => panic!("{stdout:?} should fail to parse, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn azure_cli_client_runs_az_cmd_and_maps_failures() {
+    let dir = unique_temp_dir("azcli-run");
+    let cancel = CancelToken::new();
+    let resource = "https://cognitiveservices.azure.com";
+    let tenant = "11111111-2222-4333-8444-555555555555";
+
+    let ok = write_fake_az(
+        &dir,
+        "az-ok.cmd",
+        r#"@echo off
+>"%~dp0args.txt" echo %*
+echo WARNING: fake az warning 1>&2
+echo {"accessToken":"fake.jwt.token","expires_on":4102444800,"tokenType":"Bearer"}
+"#,
+    );
+    let client = AzureCliClient::with_executable(ok);
+    let recorded_args = || {
+        std::fs::read_to_string(dir.join("args.txt"))
+            .unwrap()
+            .split_whitespace()
+            .map(|t| t.trim_matches('"').to_string())
+            .collect::<Vec<_>>()
+    };
+
+    let token = client
+        .access_token(resource, Some(tenant), &cancel)
+        .unwrap();
+    assert_eq!(token.access_token, "fake.jwt.token");
+    assert!(token.expires_in_secs > 86_400 * 365);
+    assert_eq!(
+        recorded_args(),
+        [
+            "account",
+            "get-access-token",
+            "--resource",
+            resource,
+            "--output",
+            "json",
+            "--tenant",
+            tenant
+        ]
+    );
+
+    // Without a tenant the CLI default tenant is used, so --tenant is omitted
+    std::fs::remove_file(dir.join("args.txt")).unwrap();
+    client.access_token(resource, None, &cancel).unwrap();
+    assert_eq!(
+        recorded_args(),
+        [
+            "account",
+            "get-access-token",
+            "--resource",
+            resource,
+            "--output",
+            "json"
+        ]
+    );
+
+    // Output larger than the capture limit must be drained so the child never blocks on a full pipe
+    let noisy = write_fake_az(
+        &dir,
+        "az-noisy.cmd",
+        r#"@echo off
+for /l %%i in (1,1,4000) do echo noise-noise-noise-noise-noise-noise-noise-noise-noise-noise 1>&2
+echo {"accessToken":"fake.jwt.token","expires_on":4102444800}
+"#,
+    );
+    let noisy_token = AzureCliClient::with_executable(noisy)
+        .with_deadline(Duration::from_secs(20))
+        .access_token(resource, None, &cancel)
+        .unwrap();
+    assert_eq!(noisy_token.access_token, "fake.jwt.token");
+
+    // A signed-out CLI exits non-zero; its stderr is surfaced for the user
+    let failing = write_fake_az(
+        &dir,
+        "az-fail.cmd",
+        "@echo off\necho ERROR: Please run 'az login' to setup account. 1>&2\nexit /b 1\n",
+    );
+    match AzureCliClient::with_executable(failing).access_token(resource, None, &cancel) {
+        Err(AzureCliError::Failed {
+            exit_code: Some(1),
+            stderr,
+        }) => assert!(stderr.contains("az login"), "{stderr}"),
+        other => panic!("expected a failed exit, got {other:?}"),
+    }
+
+    let garbage = write_fake_az(&dir, "az-garbage.cmd", "@echo off\necho not-json\n");
+    let err = AzureCliClient::with_executable(garbage)
+        .access_token(resource, None, &cancel)
+        .unwrap_err();
+    assert!(matches!(err, AzureCliError::Parse(_)), "{err:?}");
+
+    let err = AzureCliClient::with_executable(dir.join("missing-az.cmd"))
+        .access_token(resource, None, &cancel)
+        .unwrap_err();
+    assert_eq!(err, AzureCliError::NotFound);
+
+    // Arguments reach cmd.exe, so anything beyond a plain URL / tenant is rejected before any lookup or launch
+    let never_run = AzureCliClient::with_executable(dir.join("never-run.cmd"));
+    let too_long = "a".repeat(257);
+    let bad_tenants: [&str; 11] = [
+        "a&b",
+        "two words",
+        "x|y",
+        "x\"y",
+        "%PATH%",
+        "x^y",
+        "x>y",
+        "a/b",
+        "c:d",
+        "",
+        too_long.as_str(),
+    ];
+    for bad in bad_tenants {
+        let err = never_run
+            .access_token(resource, Some(bad), &cancel)
+            .unwrap_err();
+        assert!(
+            matches!(err, AzureCliError::InvalidArgument(_)),
+            "tenant {bad:?}: {err:?}"
+        );
+    }
+    let bad_resources = [
+        "https://x.com&calc",
+        "https://x.com y",
+        "",
+        "https://x.com\"",
+        "$(calc)",
+    ];
+    for bad in bad_resources {
+        let err = never_run.access_token(bad, None, &cancel).unwrap_err();
+        assert!(
+            matches!(err, AzureCliError::InvalidArgument(_)),
+            "resource {bad:?}: {err:?}"
+        );
+    }
+
+    // A request cancelled before the call must not start the process at all
+    std::fs::remove_file(dir.join("args.txt")).unwrap();
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    let err = client
+        .access_token(resource, Some(tenant), &cancelled)
+        .unwrap_err();
+    assert_eq!(err, AzureCliError::Cancelled);
+    assert!(!dir.join("args.txt").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn azure_cli_client_timeout_and_cancel_terminate_the_process_tree() {
+    let dir = unique_temp_dir("azcli-tree");
+    let resource = "https://cognitiveservices.azure.com";
+
+    let timed_out = AzureCliClient::with_executable(write_slow_az(&dir, "timeout", false))
+        .with_deadline(Duration::from_millis(400));
+    let started = Instant::now();
+    let err = timed_out
+        .access_token(resource, None, &CancelToken::new())
+        .unwrap_err();
+    assert_eq!(err, AzureCliError::Timeout);
+    assert!(started.elapsed() < Duration::from_secs(10));
+
+    let cancellable = AzureCliClient::with_executable(write_slow_az(&dir, "cancel", false))
+        .with_deadline(Duration::from_secs(25));
+    let cancel = CancelToken::new();
+    let canceller = cancel.clone();
+    let cancel_thread = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        canceller.cancel();
+    });
+    let started = Instant::now();
+    let err = cancellable
+        .access_token(resource, None, &cancel)
+        .unwrap_err();
+    assert_eq!(err, AzureCliError::Cancelled);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    cancel_thread.join().unwrap();
+
+    // Control: an undisturbed run lets the same descendants finish, so a missing marker proves the kill
+    let control = AzureCliClient::with_executable(write_slow_az(&dir, "control", true));
+    let token = control
+        .access_token(resource, None, &CancelToken::new())
+        .unwrap();
+    assert_eq!(token.access_token, "late");
+    assert!(dir.join("alive-control.txt").exists());
+
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !dir.join("alive-timeout.txt").exists(),
+        "descendants of the timed-out Azure CLI survived"
+    );
+    assert!(
+        !dir.join("alive-cancel.txt").exists(),
+        "descendants of the cancelled Azure CLI survived"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn azure_cli_auth_service_contract() {
+    const AOAI_RESOURCE: &str = "https://cognitiveservices.azure.com";
+    const FOUNDRY_RESOURCE: &str = "https://ai.azure.com";
+    const TENANT: &str = "11111111-2222-4333-8444-555555555555";
+    let cancel = CancelToken::new();
+
+    // 1. Unsafe tenants are rejected before the Azure CLI is launched or any request is sent
+    for tenant in ["common", "organizations", "../evil", "a b", "tenant&calc"] {
+        let (svc, transport, cli, _) =
+            azure_cli_service(|s| s.azure_tenant_id = tenant.to_string());
+        let err = dictionary_lookup(&svc, &cancel).unwrap_err();
+        assert!(matches!(err, AiError::Validation(_)), "{tenant}: {err:?}");
+        assert_eq!(cli.call_count(), 0);
+        assert_eq!(transport.inference_count(), 0);
+    }
+
+    // 2. A blank tenant selects the CLI default tenant; the Bearer token comes from the CLI, never from OAuth
+    let (svc, transport, cli, settings) =
+        azure_cli_service(|s| s.azure_tenant_id = "   ".to_string());
+    assert!(settings.get().has_configured_credentials());
+    let streamed = svc
+        .stream_completion(
+            "hello",
+            LookupMode::Dictionary,
+            "Korean",
+            "English",
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+    assert_eq!(streamed, "entra-aoai-ok");
+    assert_eq!(cli.calls(), vec![(AOAI_RESOURCE.to_string(), None)]);
+    assert_eq!(transport.token_count(), 0);
+    assert_eq!(transport.inference_count(), 1);
+    let calls = transport.take_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].url,
+        "https://sample-aoai.cognitiveservices.azure.com/openai/deployments/gpt-5.4-mini/chat/completions?api-version=2024-10-21"
+    );
+    assert_eq!(bearer_of(&calls[0]), Some("Bearer cli-token-1"));
+    assert!(!has_header(&calls[0], "api-key"));
+
+    // 3. The next lookup reuses the cached token
+    assert_eq!(dictionary_lookup(&svc, &cancel).unwrap(), "entra-aoai-ok");
+    assert_eq!(cli.call_count(), 1);
+    assert_eq!(transport.inference_count(), 2);
+    let _ = transport.take_calls();
+
+    // 4. HTTP 401 evicts the cached token so the next lookup asks the CLI for a fresh one
+    transport
+        .fail_next_inference_401
+        .store(true, Ordering::SeqCst);
+    let err = dictionary_lookup(&svc, &cancel).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            AiError::Http {
+                status: Some(401),
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(cli.call_count(), 1);
+    assert_eq!(dictionary_lookup(&svc, &cancel).unwrap(), "entra-aoai-ok");
+    assert_eq!(cli.call_count(), 2);
+    let calls = transport.take_calls();
+    assert_eq!(bearer_of(calls.last().unwrap()), Some("Bearer cli-token-2"));
+
+    // 5. The tenant is trimmed before it reaches the CLI and is part of the cache identity
+    settings.update(|s| s.azure_tenant_id = format!("  {TENANT}  "));
+    assert_eq!(dictionary_lookup(&svc, &cancel).unwrap(), "entra-aoai-ok");
+    assert_eq!(cli.call_count(), 3);
+    assert_eq!(
+        cli.calls().last().unwrap(),
+        &(AOAI_RESOURCE.to_string(), Some(TENANT.to_string()))
+    );
+    settings.update(|s| s.azure_tenant_id = TENANT.to_string());
+    assert_eq!(dictionary_lookup(&svc, &cancel).unwrap(), "entra-aoai-ok");
+    assert_eq!(cli.call_count(), 3);
+    let calls = transport.take_calls();
+    assert_eq!(bearer_of(calls.last().unwrap()), Some("Bearer cli-token-3"));
+
+    // 6. Microsoft Foundry needs a token for its own audience and keeps Bearer authentication
+    settings.update(|s| {
+        s.provider = ApiProvider::Foundry;
+        s.protocol = InferenceProtocol::AnthropicMessages;
+        s.azure_endpoint = "https://foundry-res.services.ai.azure.com".to_string();
+        s.model = "claude-sonnet-4-6".to_string();
+    });
+    let claude = svc
+        .stream_completion(
+            "hello",
+            LookupMode::Dictionary,
+            "Korean",
+            "English",
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+    assert_eq!(claude, "entra-claude-ok");
+    assert_eq!(cli.call_count(), 4);
+    assert_eq!(
+        cli.calls().last().unwrap(),
+        &(FOUNDRY_RESOURCE.to_string(), Some(TENANT.to_string()))
+    );
+    let calls = transport.take_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].url,
+        "https://foundry-res.services.ai.azure.com/anthropic/v1/messages"
+    );
+    assert_eq!(bearer_of(&calls[0]), Some("Bearer cli-token-4"));
+    assert!(calls[0]
+        .headers
+        .iter()
+        .any(|(k, v)| k == "anthropic-version" && v == "2023-06-01"));
+    assert!(!has_header(&calls[0], "x-api-key"));
+
+    settings.update(|s| {
+        s.protocol = InferenceProtocol::ChatCompletions;
+        s.model = "gpt-5.4-mini".to_string();
+    });
+    assert_eq!(dictionary_lookup(&svc, &cancel).unwrap(), "entra-aoai-ok");
+    let calls = transport.take_calls();
+    assert_eq!(
+        calls[0].url,
+        "https://foundry-res.services.ai.azure.com/openai/v1/chat/completions"
+    );
+    assert_eq!(bearer_of(&calls[0]), Some("Bearer cli-token-4"));
+    assert_eq!(transport.token_count(), 0);
+
+    // 7. Azure CLI failures become actionable errors and never reach the inference endpoint
+    let error_for = |outcome: AzureCliError| {
+        let (svc, transport, cli, _) = azure_cli_service(|_| {});
+        cli.queue(Err(outcome));
+        let err = dictionary_lookup(&svc, &CancelToken::new()).unwrap_err();
+        assert_eq!(cli.call_count(), 1);
+        assert_eq!(transport.inference_count(), 0);
+        err
+    };
+    assert!(matches!(
+        error_for(AzureCliError::NotFound),
+        AiError::Validation(m) if m.contains("az login")
+    ));
+    match error_for(AzureCliError::Failed {
+        exit_code: Some(1),
+        stderr: "ERROR: AADSTS70043: The refresh token has expired.".to_string(),
+    }) {
+        AiError::Http {
+            status: None,
+            message,
+        } => {
+            assert!(message.contains("az login"), "{message}");
+            assert!(message.contains("AADSTS70043"), "{message}");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert!(matches!(
+        error_for(AzureCliError::Cancelled),
+        AiError::Cancelled
+    ));
+    assert!(matches!(
+        error_for(AzureCliError::Timeout),
+        AiError::Timeout
+    ));
+    assert!(matches!(
+        error_for(AzureCliError::Parse("bad output".to_string())),
+        AiError::Parse(m) if m == "bad output"
+    ));
+    assert!(matches!(
+        error_for(AzureCliError::InvalidArgument("nope".to_string())),
+        AiError::Validation(m) if m == "nope"
+    ));
+    match error_for(AzureCliError::Spawn("boom".to_string())) {
+        AiError::Http {
+            status: None,
+            message,
+        } => assert!(message.contains("boom"), "{message}"),
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    // 8. A lookup cancelled up front never launches the CLI; one cancelled while the CLI runs sends no request
+    let (svc, transport, cli, _) = azure_cli_service(|_| {});
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    assert!(matches!(
+        dictionary_lookup(&svc, &cancelled).unwrap_err(),
+        AiError::Cancelled
+    ));
+    assert_eq!(cli.call_count(), 0);
+    cli.cancel_while_running.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        dictionary_lookup(&svc, &CancelToken::new()).unwrap_err(),
+        AiError::Cancelled
+    ));
+    assert_eq!(cli.call_count(), 1);
+    assert_eq!(transport.inference_count(), 0);
+
+    // 9. Verification accepts only Entra modes of Azure providers, validates first, and forces a fresh CLI token
+    let (svc, transport, cli, settings) = azure_cli_service(|_| {});
+    let mut api_key = settings.get();
+    api_key.azure_auth_mode = AzureAuthMode::ApiKey;
+    let mut custom = settings.get();
+    custom.provider = ApiProvider::Custom;
+    let mut bad_tenant = settings.get();
+    bad_tenant.azure_tenant_id = "common".to_string();
+    for rejected in [&api_key, &custom, &bad_tenant] {
+        let err = svc.verify_entra_credentials(rejected, &cancel).unwrap_err();
+        assert!(matches!(err, AiError::Validation(_)), "{err:?}");
+    }
+    assert_eq!(cli.call_count(), 0);
+
+    svc.verify_entra_credentials(&settings.get(), &cancel)
+        .unwrap();
+    assert_eq!(cli.call_count(), 1);
+    assert_eq!(dictionary_lookup(&svc, &cancel).unwrap(), "entra-aoai-ok");
+    assert_eq!(cli.call_count(), 1);
+    let calls = transport.take_calls();
+    assert_eq!(bearer_of(&calls[0]), Some("Bearer cli-token-1"));
+    svc.verify_entra_credentials(&settings.get(), &cancel)
+        .unwrap();
+    assert_eq!(cli.call_count(), 2);
+    assert_eq!(transport.token_count(), 0);
+
+    // 10. Tokens with almost no lifetime left are never cached; longer-lived ones are reused
+    let (svc, transport, cli, _) = azure_cli_service(|_| {});
+    cli.queue_token("short-1", 1);
+    cli.queue_token("short-2", 0);
+    cli.queue_token("medium-1", 100);
+    for _ in 0..4 {
+        dictionary_lookup(&svc, &cancel).unwrap();
+    }
+    assert_eq!(cli.call_count(), 3);
+    let tokens: Vec<String> = transport
+        .take_calls()
+        .iter()
+        .map(|c| bearer_of(c).unwrap().to_string())
+        .collect();
+    assert_eq!(
+        tokens,
+        [
+            "Bearer short-1",
+            "Bearer short-2",
+            "Bearer medium-1",
+            "Bearer medium-1"
+        ]
+    );
+}
+
+/// Polls `condition` for up to five seconds.
+fn wait_until(condition: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if condition() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    condition()
+}
+
+#[test]
+fn entra_token_prewarm_contract() {
+    let cancel = CancelToken::new();
+    let settle = || std::thread::sleep(Duration::from_millis(150));
+
+    // 1. A lookup that arrives while the warm-up runs waits for it instead of launching a second CLI
+    let (svc, transport, cli, _) = azure_cli_service(|_| {});
+    cli.delay_ms.store(300, Ordering::SeqCst);
+    svc.prewarm_credentials();
+    assert!(wait_until(|| cli.call_count() == 1));
+    assert_eq!(dictionary_lookup(&svc, &cancel).unwrap(), "entra-aoai-ok");
+    assert_eq!(cli.call_count(), 1);
+    assert_eq!(
+        bearer_of(&transport.take_calls()[0]),
+        Some("Bearer cli-token-1")
+    );
+
+    // 2. While a token is cached, warming up again does nothing
+    svc.prewarm_credentials();
+    settle();
+    assert_eq!(cli.call_count(), 1);
+
+    // 3. A finished warm-up serves the first lookup from the cache
+    let (svc, transport, cli, _) = azure_cli_service(|_| {});
+    svc.prewarm_credentials();
+    assert!(wait_until(|| cli.call_count() == 1));
+    settle();
+    assert_eq!(dictionary_lookup(&svc, &cancel).unwrap(), "entra-aoai-ok");
+    assert_eq!(cli.call_count(), 1);
+    assert_eq!(
+        bearer_of(&transport.take_calls()[0]),
+        Some("Bearer cli-token-1")
+    );
+
+    // 4. A failed warm-up is silent, backs off, and leaves the lookup's own attempt untouched
+    let (svc, _, cli, _) = azure_cli_service(|_| {});
+    cli.queue(Err(AzureCliError::NotFound));
+    svc.prewarm_credentials();
+    assert!(wait_until(|| cli.call_count() == 1));
+    settle();
+    svc.prewarm_credentials();
+    settle();
+    assert_eq!(cli.call_count(), 1, "a failed warm-up must back off");
+    assert_eq!(dictionary_lookup(&svc, &cancel).unwrap(), "entra-aoai-ok");
+    assert_eq!(cli.call_count(), 2);
+
+    // 5. Nothing is warmed up without Entra Bearer authentication or with unusable settings
+    let (svc, _, cli, _) = azure_cli_service(|s| s.azure_auth_mode = AzureAuthMode::ApiKey);
+    svc.prewarm_credentials();
+    let (svc_bad, _, cli_bad, _) = azure_cli_service(|s| s.azure_tenant_id = "common".to_string());
+    svc_bad.prewarm_credentials();
+    settle();
+    assert_eq!(cli.call_count(), 0);
+    assert_eq!(cli_bad.call_count(), 0);
+
+    // 6. Service Principal sign-in warms up through the token endpoint, not the Azure CLI
+    let (svc, transport, cli, _) = azure_cli_service(|s| {
+        s.azure_auth_mode = AzureAuthMode::EntraServicePrincipal;
+        s.azure_tenant_id = "f5dba041-0afe-4136-b859-9450eba31ec1".to_string();
+        s.azure_client_id = "245325cc-c15d-465c-af5c-2123a4182661".to_string();
+        s.azure_client_secret = "secret".to_string();
+    });
+    svc.prewarm_credentials();
+    assert!(wait_until(|| transport.token_count() == 1));
+    settle();
+    assert_eq!(dictionary_lookup(&svc, &cancel).unwrap(), "entra-aoai-ok");
+    assert_eq!(transport.token_count(), 1);
+    assert_eq!(cli.call_count(), 0);
+
+    // 7. A lookup cancelled while it waits for the warm-up returns promptly and starts nothing new
+    let (svc, _, cli, _) = azure_cli_service(|_| {});
+    cli.delay_ms.store(1000, Ordering::SeqCst);
+    svc.prewarm_credentials();
+    assert!(wait_until(|| cli.call_count() == 1));
+    let waiting = CancelToken::new();
+    let canceller = waiting.clone();
+    let cancel_later = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        canceller.cancel();
+    });
+    let started = Instant::now();
+    assert!(matches!(
+        dictionary_lookup(&svc, &waiting).unwrap_err(),
+        AiError::Cancelled
+    ));
+    assert!(
+        started.elapsed() < Duration::from_millis(800),
+        "the cancelled lookup kept waiting for the warm-up"
+    );
+    cancel_later.join().unwrap();
+    assert_eq!(cli.call_count(), 1);
+    assert_eq!(dictionary_lookup(&svc, &cancel).unwrap(), "entra-aoai-ok");
+    assert_eq!(cli.call_count(), 1);
+}
+
+#[test]
+fn azure_cli_auth_settings_serialization_and_ui_parity() {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+
+    // 1. The mode applies only to Azure OpenAI / Foundry and needs no stored secret
+    let mut settings = AppSettings {
+        azure_auth_mode: AzureAuthMode::EntraAzureCli,
+        ..AppSettings::default()
+    };
+    for provider in [ApiProvider::AzureOpenAI, ApiProvider::Foundry] {
+        settings.provider = provider;
+        assert!(settings.uses_entra_azure_cli());
+        assert!(settings.uses_entra_bearer());
+        assert!(!settings.uses_entra_service_principal());
+        assert!(settings.has_configured_credentials());
+    }
+    for provider in [
+        ApiProvider::OpenAI,
+        ApiProvider::Anthropic,
+        ApiProvider::Google,
+        ApiProvider::OpenRouter,
+        ApiProvider::Custom,
+    ] {
+        settings.provider = provider;
+        assert!(!settings.uses_entra_azure_cli());
+        assert!(!settings.uses_entra_bearer());
+        assert!(!settings.has_configured_credentials());
+    }
+
+    // 2. JSON stays compatible: integer on disk, integer or name accepted on read
+    let from_int: AppSettings = serde_json::from_str(r#"{"azureAuthMode":2}"#).unwrap();
+    assert_eq!(from_int.azure_auth_mode, AzureAuthMode::EntraAzureCli);
+    let from_name: AppSettings =
+        serde_json::from_str(r#"{"azureAuthMode":"EntraAzureCli"}"#).unwrap();
+    assert_eq!(from_name.azure_auth_mode, AzureAuthMode::EntraAzureCli);
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "verbacore-azcli-settings-test-{}.json",
+        std::process::id()
+    ));
+    let disk_svc = SettingsService::with_path(tmp_path.clone());
+    disk_svc.update(|s| {
+        s.provider = ApiProvider::Foundry;
+        s.azure_auth_mode = AzureAuthMode::EntraAzureCli;
+        s.azure_tenant_id = "11111111-2222-4333-8444-555555555555".to_string();
+        s.azure_endpoint = "https://sample-foundry.cognitiveservices.azure.com".to_string();
+        s.model = "gpt-5.4-mini".to_string();
+    });
+    disk_svc.save().unwrap();
+    let raw_json = std::fs::read_to_string(&tmp_path).unwrap();
+    assert!(raw_json.contains("\"azureAuthMode\": 2"));
+    let reloaded_svc = SettingsService::with_path(tmp_path.clone());
+    reloaded_svc.load();
+    let reloaded = reloaded_svc.get();
+    assert_eq!(reloaded.azure_auth_mode, AzureAuthMode::EntraAzureCli);
+    assert!(reloaded.uses_entra_azure_cli());
+    assert_eq!(
+        reloaded.azure_tenant_id,
+        "11111111-2222-4333-8444-555555555555"
+    );
+    let _ = std::fs::remove_file(&tmp_path);
+
+    // 3. Settings-window verification obtains a token from the Azure CLI and reports success or the failure
+    let loc_en = Arc::new(LocalizationService::new(UiLanguage::English));
+    let (svc, transport, cli, svc_settings) = azure_cli_service(|_| {});
+    let mut vm = SettingsViewModel::new(
+        Arc::clone(&svc_settings),
+        Arc::clone(&loc_en),
+        LookupCacheService::in_memory(Arc::clone(&svc_settings)),
+        Arc::new(HistoryService::in_memory()),
+    )
+    .with_ai(Arc::clone(&svc));
+    assert!(vm.uses_entra_cli());
+    vm.verify_entra_with(&svc).unwrap();
+    assert!(!vm.status_is_error);
+    assert_eq!(vm.status_message, loc_en.get("Settings_EntraTestSuccess"));
+    assert_eq!(cli.call_count(), 1);
+    assert_eq!(transport.token_count(), 0);
+    assert_eq!(transport.inference_count(), 0);
+
+    cli.queue(Err(AzureCliError::Failed {
+        exit_code: Some(1),
+        stderr: "ERROR: Please run 'az login' to setup account.".to_string(),
+    }));
+    let message = vm.verify_entra_with(&svc).unwrap_err();
+    assert!(message.contains("az login"), "{message}");
+    assert!(vm.status_is_error);
+    assert_eq!(cli.call_count(), 2);
+
+    vm.set_azure_auth_mode(AzureAuthMode::ApiKey);
+    assert!(vm.verify_entra_with(&svc).is_err());
+    assert_eq!(cli.call_count(), 2);
+
+    // 4. Offscreen Direct2D Settings render in Azure CLI mode: no secret cards, no label overflow
+    let d2d = D2dEngine::new().unwrap();
+    let rendered_labels = |lang: UiLanguage,
+                           provider_disp: &str,
+                           mode: AzureAuthMode,
+                           width: i32|
+     -> (Arc<LocalizationService>, Vec<String>) {
+        let loc = Arc::new(LocalizationService::new(lang));
+        let render_settings = Arc::new(SettingsService::in_memory());
+        let mut vm = SettingsViewModel::new(
+            Arc::clone(&render_settings),
+            Arc::clone(&loc),
+            LookupCacheService::in_memory(Arc::clone(&render_settings)),
+            Arc::new(HistoryService::in_memory()),
+        );
+        vm.set_provider(provider_disp);
+        vm.set_azure_auth_mode(mode);
+        vm.azure_endpoint = if provider_disp == "Microsoft Foundry" {
+            "https://sample.services.ai.azure.com".to_string()
+        } else {
+            "https://sample-aoai.openai.azure.com".to_string()
+        };
+        vm.selected_model = "gpt-5.4-mini".to_string();
+        vm.advanced_expanded = true;
+        assert_eq!(vm.uses_entra_cli(), mode == AzureAuthMode::EntraAzureCli);
+        assert_eq!(
+            vm.uses_entra_sp(),
+            mode == AzureAuthMode::EntraServicePrincipal
+        );
+        assert_eq!(vm.azure_auth_hint().is_some(), vm.uses_entra());
+        let (_, metrics) = render_settings_offscreen(&d2d, &mut vm, width, 1100, true).unwrap();
+        for m in &metrics {
+            assert!(
+                m.left >= -1.0 && m.right <= m.view_width + 1.0,
+                "Azure CLI UI label overflowed in {lang:?}/{provider_disp}/{width}: {} ({}..{} > {})",
+                m.text,
+                m.left,
+                m.right,
+                m.view_width
+            );
+        }
+        (loc, metrics.into_iter().map(|m| m.text).collect())
+    };
+    for lang in [
+        UiLanguage::Korean,
+        UiLanguage::English,
+        UiLanguage::Japanese,
+        UiLanguage::Chinese,
+    ] {
+        for provider_disp in ["Azure OpenAI", "Microsoft Foundry"] {
+            for width in [480i32, 760i32] {
+                let (loc, labels) =
+                    rendered_labels(lang, provider_disp, AzureAuthMode::EntraAzureCli, width);
+                let has = |text: &str| labels.iter().any(|l| l == text);
+                assert!(has(loc.get("Settings_AzureAuthMode")), "{lang:?}/{width}");
+                assert!(
+                    !has(loc.get("Settings_AzureClientSecret")),
+                    "Azure CLI mode must not show the client secret card ({lang:?}/{width})"
+                );
+                assert!(
+                    !has("API Key"),
+                    "Azure CLI mode must not show the API key card ({lang:?}/{width})"
+                );
+            }
+        }
+    }
+
+    // The card sets of the other two modes are unchanged
+    let (loc, sp_labels) = rendered_labels(
+        UiLanguage::English,
+        "Azure OpenAI",
+        AzureAuthMode::EntraServicePrincipal,
+        760,
+    );
+    assert!(sp_labels
+        .iter()
+        .any(|l| l == loc.get("Settings_AzureClientSecret")));
+    assert!(!sp_labels.iter().any(|l| l == "API Key"));
+    let (loc, key_labels) = rendered_labels(
+        UiLanguage::English,
+        "Azure OpenAI",
+        AzureAuthMode::ApiKey,
+        760,
+    );
+    assert!(key_labels.iter().any(|l| l == "API Key"));
+    assert!(!key_labels
+        .iter()
+        .any(|l| l == loc.get("Settings_AzureClientSecret")));
 }

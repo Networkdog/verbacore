@@ -41,6 +41,7 @@ Use these names when communicating. When adding new elements, always assign a na
 |------|---------------|-------------|
 | **KeyHook** | `platform::hooks::CapsLockService` | Dedicated keyboard/mouse hook thread, EnsoHold/QuickTap detection, pre-focus buffer management |
 | **AiEngine** | `services::ai::OpenAiService` | 7-provider protocol-aware requests, validation, responses, and SSE parsing over WinHTTP |
+| **AzureCliTokenSource** | `services::azcli::AzureCliClient` | Entra ID token from the signed-in Azure CLI (`az account get-access-token`), with validated arguments, 30s deadline, and `CancelToken` process-tree termination |
 | **PromptEngine** | `services::prompt::PromptBuilder` | Mode-specific prompt generation + zero-regex AutoMode selection |
 | **ConfigStore** | `services::settings::SettingsService` | JSON settings + Win32 DPAPI encryption (`serde`) |
 | **HistoryStore** | `services::history::HistoryService` | JSON history (200 items) + 500ms debounced save |
@@ -65,13 +66,14 @@ Use these names when communicating. When adding new elements, always assign a na
 | Name | Enum | Values |
 |------|------|--------|
 | **Provider** | `ApiProvider` | `OpenAI`, `AzureOpenAI`, `Anthropic`, `Google`, `OpenRouter`, `Custom`, `Foundry` |
-| **AzureAuthMode** | `AzureAuthMode` | `ApiKey`, `EntraServicePrincipal` |
+| **AzureAuthMode** | `AzureAuthMode` | `ApiKey`, `EntraServicePrincipal`, `EntraAzureCli` |
 | **ApiProtocol** | `InferenceProtocol` | `ChatCompletions`, `AnthropicMessages` |
 | **ReasoningOptions** | `ReasoningMode` | `ModelDefault`, `OpenAiEffort`, `ThinkingEnabled`, `ThinkingDisabled`, `AnthropicAdaptive`, `AnthropicBudgeted` |
 | **InstructionRole** | `InstructionRole` | `System`, `Developer`, `User` |
 | **TokenParameter** | `OutputTokenParameter` | `ModelDefault`, `MaxCompletionTokens`, `MaxTokens` |
 | **Position** | `OverlayPosition` | `TopLeft` through `BottomRight` (9 positions) |
-| **Size** | `OverlaySize` | `Small`, `Medium`, `Large` |
+| **Size** | `OverlaySize` | `Small` (30%), `Medium` (40%), `Large` (50%) of the primary display's physical width and height; proportionally fit smaller work areas |
+| **DisplayMonitor** | `OverlayMonitor` | `Primary`, `Foreground` (default), `Cursor` |
 | **Theme** | `ThemeMode` | `System`, `Light`, `Dark` |
 | **Mode** | `LookupMode` | `Dictionary`, `Translate`, `Assist` |
 
@@ -79,9 +81,10 @@ Use these names when communicating. When adding new elements, always assign a na
 | Name | Binding | Description |
 |------|---------|-------------|
 | **ApiProtocol** | `Protocol` | Explicit Foundry/Custom request and response format |
-| **AzureAuthMode** | `azure_auth_mode` | Azure OpenAI / Foundry auth mode (`ApiKey` vs `EntraServicePrincipal`) |
+| **AzureAuthMode** | `azure_auth_mode` | Azure OpenAI / Foundry auth mode (`ApiKey`, `EntraServicePrincipal`, or `EntraAzureCli`) |
 | **EntraServicePrincipalCredentials** | `azure_tenant_id`, `azure_client_id`, `azure_client_secret` | Entra ID Service Principal OAuth 2.0 client credentials (secret DPAPI-encrypted as `azureClientSecretProtected`) |
-| **EntraAuthTest** | `HitAction::TestEntraAuth` | Live OAuth 2.0 `client_credentials` token acquisition verification button in **SettingsPanel** |
+| **EntraAzureCliSignIn** | `azure_auth_mode = EntraAzureCli`, optional `azure_tenant_id` | Uses the account signed in with `az login`; no client ID or secret is stored, and an empty tenant means the Azure CLI default |
+| **EntraAuthTest** | `HitAction::TestEntraAuth` | Live token acquisition verification button in **SettingsPanel** (OAuth 2.0 `client_credentials` for a Service Principal, `az account get-access-token` for Azure CLI sign-in) |
 | **RequestOptions** | Advanced request options Expander | Collapsed by default; model-specific overrides |
 | **ReasoningOptions** | `SelectedReasoningMode`, `ReasoningEffort` | Explicit reasoning schema and optional effort |
 | **TokenLimit** | `TokenLimitParameter`, `MaxOutputTokens` | Optional Chat limit or required Messages limit |
@@ -99,6 +102,13 @@ Use these names when communicating. When adding new elements, always assign a na
 | **ResultViewer** | `ResultViewer` | Markdown result display (FlowDocumentScrollViewer) |
 | **StatusBar** | `StatusLabel` | Bottom status message |
 | **LoadingSpinner** | `LoadingPanel` | Loading indicator during API calls |
+
+## Appearance Settings
+| Name | Binding | Description |
+|------|---------|-------------|
+| **DisplayMonitor** | `overlay_monitor` | Select the primary display, active window's display, or mouse pointer's display |
+| **OverlaySize** | `overlay_size` | Primary-resolution size preset, independent of destination DPI |
+| **OverlayPosition** | `popup_position` | Nine anchors within the selected display's work area |
 
 ## Tray (System Tray)
 | Name | Description |

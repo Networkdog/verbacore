@@ -2,6 +2,7 @@ use crate::models::{
     ApiProvider, AppSettings, InferenceProtocol, InstructionRole, LookupMode, OutputTokenParameter,
     ReasoningMode,
 };
+use crate::services::azcli::{AzureCliClient, AzureCliError, AzureCliTokenSource};
 use crate::services::prompt::PromptBuilder;
 use crate::services::settings::SettingsService;
 use crate::services::winhttp::{send_winhttp, CancelToken, HttpError};
@@ -10,9 +11,14 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Read};
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant, SystemTime};
 use url::Url;
+
+/// After a failed background token warm-up, the next one waits this long so a missing or
+/// signed-out Azure CLI is not launched on every overlay activation.
+const TOKEN_PREWARM_BACKOFF: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub enum AiError {
@@ -88,30 +94,55 @@ struct CachedEntraToken {
 
 pub struct OpenAiService {
     transport: Arc<dyn HttpTransport>,
+    azure_cli: Arc<dyn AzureCliTokenSource>,
     settings: Arc<SettingsService>,
     prompt_builder: PromptBuilder,
     entra_token_cache: Mutex<Option<CachedEntraToken>>,
+    /// Held while a token is being acquired so a warm-up and a lookup never run it twice.
+    entra_token_flight: Mutex<()>,
+    prewarm_running: AtomicBool,
+    prewarm_retry_after: Mutex<Option<Instant>>,
+}
+
+/// Clears the warm-up flag even if the warm-up thread panics.
+struct PrewarmGuard<'a>(&'a AtomicBool);
+
+impl Drop for PrewarmGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 impl OpenAiService {
     pub fn new(settings: Arc<SettingsService>) -> Arc<Self> {
-        Arc::new(Self {
-            transport: Arc::new(WinHttpTransport::new(60_000)),
+        Self::with_transport_and_azure_cli(
+            Arc::new(WinHttpTransport::new(60_000)),
+            Arc::new(AzureCliClient::new()),
             settings,
-            prompt_builder: PromptBuilder,
-            entra_token_cache: Mutex::new(None),
-        })
+        )
     }
 
     pub fn with_transport(
         transport: Arc<dyn HttpTransport>,
         settings: Arc<SettingsService>,
     ) -> Arc<Self> {
+        Self::with_transport_and_azure_cli(transport, Arc::new(AzureCliClient::new()), settings)
+    }
+
+    pub fn with_transport_and_azure_cli(
+        transport: Arc<dyn HttpTransport>,
+        azure_cli: Arc<dyn AzureCliTokenSource>,
+        settings: Arc<SettingsService>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             transport,
+            azure_cli,
             settings,
             prompt_builder: PromptBuilder,
             entra_token_cache: Mutex::new(None),
+            entra_token_flight: Mutex::new(()),
+            prewarm_running: AtomicBool::new(false),
+            prewarm_retry_after: Mutex::new(None),
         })
     }
 
@@ -273,6 +304,14 @@ impl OpenAiService {
             if settings.azure_client_secret.trim().is_empty() {
                 return Err("Enter a Microsoft Entra Client Secret.".to_string());
             }
+        } else if settings.uses_entra_azure_cli() {
+            let tenant = settings.azure_tenant_id.trim();
+            if !tenant.is_empty() && !is_valid_entra_tenant(tenant) {
+                return Err(
+                    "Enter a valid Microsoft Entra Tenant ID (GUID or verified tenant domain), or leave it empty to use the Azure CLI default tenant."
+                        .to_string(),
+                );
+            }
         }
         Ok(())
     }
@@ -423,14 +462,15 @@ impl OpenAiService {
         *self.entra_token_cache.lock().unwrap() = None;
     }
 
-    /// Validates Entra ID Service Principal settings and performs a live OAuth 2.0
-    /// `client_credentials` token acquisition, caching the resulting Bearer token on success.
+    /// Validates Entra ID settings and performs a live token acquisition, caching the resulting
+    /// Bearer token on success: OAuth 2.0 `client_credentials` for a Service Principal, or
+    /// `az account get-access-token` for the user signed in to the Azure CLI.
     pub fn verify_entra_credentials(
         &self,
         settings: &AppSettings,
         cancel: &CancelToken,
     ) -> Result<(), AiError> {
-        if !settings.uses_entra_service_principal() {
+        if !settings.uses_entra_bearer() {
             return Err(AiError::Validation(
                 "Select Microsoft Entra ID authentication for Azure OpenAI or Microsoft Foundry."
                     .to_string(),
@@ -441,9 +481,141 @@ impl OpenAiService {
             let _ = Self::validate_endpoint(&settings.azure_endpoint, false)
                 .map_err(AiError::Validation)?;
         }
-        self.evict_entra_token_cache();
-        let _ = self.acquire_entra_bearer_token(settings, cancel)?;
+        let _ = self.acquire_entra_bearer_token_inner(settings, cancel, true)?;
         Ok(())
+    }
+
+    fn cached_entra_token(&self, cache_key: &[u8; 32]) -> Option<String> {
+        let guard = self.entra_token_cache.lock().unwrap();
+        let entry = guard.as_ref()?;
+        (entry.cache_key == *cache_key
+            && Instant::now() < entry.expires_at_mono
+            && SystemTime::now() < entry.expires_at_wall)
+            .then(|| entry.access_token.clone())
+    }
+
+    /// Keeps a token only while a safe margin of its lifetime remains.
+    fn store_entra_token(&self, cache_key: [u8; 32], access_token: &str, ttl_secs: u64) {
+        if ttl_secs < 2 {
+            return;
+        }
+        let usable_secs = if ttl_secs > 360 {
+            ttl_secs - 300
+        } else {
+            (ttl_secs / 2).max(1)
+        };
+        let usable = Duration::from_secs(usable_secs);
+        *self.entra_token_cache.lock().unwrap() = Some(CachedEntraToken {
+            cache_key,
+            access_token: access_token.to_string(),
+            expires_at_mono: Instant::now() + usable,
+            expires_at_wall: SystemTime::now() + usable,
+        });
+    }
+
+    /// Cache key for the credentials in `settings`. The Azure CLI domain tag keeps those keys
+    /// disjoint from Service Principal keys.
+    fn entra_cache_key(settings: &AppSettings) -> Result<[u8; 32], AiError> {
+        let mut hasher = Sha256::new();
+        if settings.uses_entra_azure_cli() {
+            let resource =
+                Self::oauth_scope_for_provider(settings.provider).trim_end_matches("/.default");
+            hasher.update(b"azure-cli");
+            hasher.update([0u8]);
+            hasher.update(resource.as_bytes());
+            hasher.update([0u8]);
+            hasher.update(settings.azure_tenant_id.trim().as_bytes());
+        } else {
+            let token_url = Self::get_entra_token_url(settings).map_err(AiError::Validation)?;
+            let scope = Self::oauth_scope_for_provider(settings.provider);
+            hasher.update(token_url.as_bytes());
+            hasher.update([0u8]);
+            hasher.update(settings.azure_client_id.trim().as_bytes());
+            hasher.update([0u8]);
+            hasher.update(settings.azure_client_secret.trim().as_bytes());
+            hasher.update([0u8]);
+            hasher.update(scope.as_bytes());
+        }
+        Ok(hasher.finalize().into())
+    }
+
+    /// Waits for the token acquisition currently in flight, honouring `cancel` so an abandoned
+    /// lookup does not stall behind a slow warm-up.
+    fn lock_token_flight(&self, cancel: &CancelToken) -> Result<MutexGuard<'_, ()>, AiError> {
+        loop {
+            match self.entra_token_flight.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+                Err(TryLockError::WouldBlock) => {}
+            }
+            if cancel.is_cancelled() {
+                return Err(AiError::Cancelled);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Starts acquiring the Entra token in the background so the first lookup after startup or
+    /// after the cached token expired does not wait for `az account get-access-token` (about
+    /// 1.5 s) or the token endpoint. Never blocks and never reports errors: a failed warm-up is
+    /// retried by the lookup itself, and the next warm-up waits `TOKEN_PREWARM_BACKOFF`.
+    pub fn prewarm_credentials(self: &Arc<Self>) {
+        let settings = self.settings.get();
+        if !settings.uses_entra_bearer() || Self::validate_entra_settings(&settings).is_err() {
+            return;
+        }
+        let Ok(cache_key) = Self::entra_cache_key(&settings) else {
+            return;
+        };
+        if self.cached_entra_token(&cache_key).is_some() {
+            return;
+        }
+        let backoff = *self.prewarm_retry_after.lock().unwrap();
+        if backoff.is_some_and(|until| Instant::now() < until) {
+            return;
+        }
+        if self
+            .prewarm_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+
+        let service = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("VerbaCore.TokenWarm".to_string())
+            .spawn(move || {
+                let _running = PrewarmGuard(&service.prewarm_running);
+                let outcome =
+                    service.acquire_entra_bearer_token_inner(&settings, &CancelToken::new(), false);
+                *service.prewarm_retry_after.lock().unwrap() = outcome
+                    .err()
+                    .map(|_| Instant::now() + TOKEN_PREWARM_BACKOFF);
+            });
+        if spawned.is_err() {
+            self.prewarm_running.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn request_azure_cli_token(
+        &self,
+        settings: &AppSettings,
+        cancel: &CancelToken,
+        cache_key: [u8; 32],
+    ) -> Result<String, AiError> {
+        let resource =
+            Self::oauth_scope_for_provider(settings.provider).trim_end_matches("/.default");
+        let tenant = Some(settings.azure_tenant_id.trim()).filter(|t| !t.is_empty());
+        let issued = self
+            .azure_cli
+            .access_token(resource, tenant, cancel)
+            .map_err(map_azure_cli_error)?;
+        if cancel.is_cancelled() {
+            return Err(AiError::Cancelled);
+        }
+        self.store_entra_token(cache_key, &issued.access_token, issued.expires_in_secs);
+        Ok(issued.access_token)
     }
 
     fn acquire_entra_bearer_token(
@@ -451,35 +623,52 @@ impl OpenAiService {
         settings: &AppSettings,
         cancel: &CancelToken,
     ) -> Result<String, AiError> {
+        self.acquire_entra_bearer_token_inner(settings, cancel, false)
+    }
+
+    /// `force_fresh` drops the cached token and always asks the identity provider (the settings
+    /// "Test" button must prove the credentials work right now).
+    fn acquire_entra_bearer_token_inner(
+        &self,
+        settings: &AppSettings,
+        cancel: &CancelToken,
+        force_fresh: bool,
+    ) -> Result<String, AiError> {
         if cancel.is_cancelled() {
             return Err(AiError::Cancelled);
         }
+        let cache_key = Self::entra_cache_key(settings)?;
+        if !force_fresh {
+            if let Some(token) = self.cached_entra_token(&cache_key) {
+                return Ok(token);
+            }
+        }
+
+        let _in_flight = self.lock_token_flight(cancel)?;
+        if force_fresh {
+            self.evict_entra_token_cache();
+        } else if let Some(token) = self.cached_entra_token(&cache_key) {
+            // A warm-up finished while this call was waiting for it.
+            return Ok(token);
+        }
+
+        if settings.uses_entra_azure_cli() {
+            self.request_azure_cli_token(settings, cancel, cache_key)
+        } else {
+            self.request_service_principal_token(settings, cancel, cache_key)
+        }
+    }
+
+    fn request_service_principal_token(
+        &self,
+        settings: &AppSettings,
+        cancel: &CancelToken,
+        cache_key: [u8; 32],
+    ) -> Result<String, AiError> {
         let token_url = Self::get_entra_token_url(settings).map_err(AiError::Validation)?;
         let scope = Self::oauth_scope_for_provider(settings.provider);
         let client_id = settings.azure_client_id.trim();
         let client_secret = settings.azure_client_secret.trim();
-
-        let mut hasher = Sha256::new();
-        hasher.update(token_url.as_bytes());
-        hasher.update([0u8]);
-        hasher.update(client_id.as_bytes());
-        hasher.update([0u8]);
-        hasher.update(client_secret.as_bytes());
-        hasher.update([0u8]);
-        hasher.update(scope.as_bytes());
-        let cache_key: [u8; 32] = hasher.finalize().into();
-
-        {
-            let guard = self.entra_token_cache.lock().unwrap();
-            if let Some(ref entry) = *guard {
-                if entry.cache_key == cache_key
-                    && Instant::now() < entry.expires_at_mono
-                    && SystemTime::now() < entry.expires_at_wall
-                {
-                    return Ok(entry.access_token.clone());
-                }
-            }
-        }
 
         let headers = vec![(
             "Content-Type".to_string(),
@@ -536,21 +725,7 @@ impl OpenAiService {
             })?;
 
         let ttl_secs = parsed.expires_in.unwrap_or(3600);
-        if ttl_secs >= 2 {
-            let usable_secs = if ttl_secs > 360 {
-                ttl_secs - 300
-            } else {
-                (ttl_secs / 2).max(1)
-            };
-            let usable = Duration::from_secs(usable_secs);
-            let mut guard = self.entra_token_cache.lock().unwrap();
-            *guard = Some(CachedEntraToken {
-                cache_key,
-                access_token: token.clone(),
-                expires_at_mono: Instant::now() + usable,
-                expires_at_wall: SystemTime::now() + usable,
-            });
-        }
+        self.store_entra_token(cache_key, &token, ttl_secs);
 
         Ok(token)
     }
@@ -683,7 +858,7 @@ impl OpenAiService {
         }
         let settings = self.settings.get();
         Self::validate_configuration(&settings).map_err(AiError::Validation)?;
-        let bearer = if settings.uses_entra_service_principal() {
+        let bearer = if settings.uses_entra_bearer() {
             Some(self.acquire_entra_bearer_token(&settings, cancel)?)
         } else {
             None
@@ -782,7 +957,7 @@ impl OpenAiService {
         }
         let settings = self.settings.get();
         Self::validate_configuration(&settings).map_err(AiError::Validation)?;
-        let bearer = if settings.uses_entra_service_principal() {
+        let bearer = if settings.uses_entra_bearer() {
             Some(self.acquire_entra_bearer_token(&settings, cancel)?)
         } else {
             None
@@ -1098,6 +1273,31 @@ fn map_entra_token_error(err: HttpError) -> AiError {
                 ),
             }
         }
+    }
+}
+
+fn map_azure_cli_error(err: AzureCliError) -> AiError {
+    match err {
+        AzureCliError::Cancelled => AiError::Cancelled,
+        AzureCliError::Timeout => AiError::Timeout,
+        AzureCliError::NotFound => AiError::Validation(
+            "Azure CLI(az)를 찾을 수 없습니다 — Azure CLI를 설치한 뒤 `az login`으로 로그인해주세요."
+                .to_string(),
+        ),
+        AzureCliError::InvalidArgument(msg) => AiError::Validation(msg),
+        AzureCliError::Spawn(msg) => AiError::Http {
+            status: None,
+            message: format!("Azure CLI 실행 실패 — {msg}"),
+        },
+        AzureCliError::Failed { stderr, .. } => AiError::Http {
+            status: None,
+            message: format!(
+                "Azure CLI 토큰 발급 실패 — `az login`으로 다시 로그인하고 테넌트 접근 권한을 확인해주세요.\n\n{stderr}"
+            )
+            .trim()
+            .to_string(),
+        },
+        AzureCliError::Parse(msg) => AiError::Parse(msg),
     }
 }
 

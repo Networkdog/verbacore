@@ -1,10 +1,11 @@
 use crate::i18n::{format_one, LocalizationService};
-use crate::models::{LookupHistoryItem, LookupMode, OverlayPosition, OverlaySize};
+use crate::models::{LookupHistoryItem, LookupMode, OverlayMonitor, OverlaySize};
 use crate::platform::hooks::{CapsLockService, HookEvent};
 use crate::platform::selection::CursorTextService;
 use crate::platform::win32::{
     cached_module_handle, copy_text_to_clipboard, dpi_scale_for_hwnd, is_input_desktop_current,
-    is_window_shell_cloaked, primary_work_area, try_unlock_foreground_for_quick_tap,
+    is_window_shell_cloaked, overlay_monitor_geometry, overlay_rect, primary_monitor_geometry,
+    show_warning_box, try_unlock_foreground_for_quick_tap,
 };
 use crate::services::ai::{AiError, OpenAiService};
 use crate::services::cache::LookupCacheService;
@@ -47,14 +48,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, RegisterClassW,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW,
     CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-    SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_IME_COMPOSITION,
-    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_MOUSEWHEEL, WM_SETFOCUS, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_SETFOCUS, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 pub const WM_APP_HOOK_QUEUE: u32 = 0x8020;
 pub const WM_APP_WORKER_QUEUE: u32 = 0x8021;
+const WM_APP_GEOMETRY: u32 = 0x8022;
 
 const TIMER_ANIM: usize = 1;
 const TIMER_AUTOHIDE: usize = 2;
@@ -113,6 +115,10 @@ pub trait LookupBackend: Send + Sync {
         cancel: &CancelToken,
         on_chunk: &mut dyn FnMut(&str),
     ) -> Result<String, AiError>;
+
+    /// Hint that a lookup is probably coming: lets the backend do slow, non-essential setup (such
+    /// as acquiring an Entra token) in the background. Must not block.
+    fn prewarm(self: Arc<Self>) {}
 }
 
 impl LookupBackend for OpenAiService {
@@ -133,6 +139,10 @@ impl LookupBackend for OpenAiService {
             cancel,
             |c| on_chunk(c),
         )
+    }
+
+    fn prewarm(self: Arc<Self>) {
+        self.prewarm_credentials();
     }
 }
 
@@ -162,6 +172,7 @@ struct OverlayState {
     top: i32,
     width: i32,
     height: i32,
+    source_hwnd: HWND,
     alpha: u8,
     scale: f32,
     translate_y: f32,
@@ -277,6 +288,7 @@ impl OverlayWindow {
             top: -32000,
             width: 700,
             height: 600,
+            source_hwnd: HWND::default(),
             alpha: 0,
             scale: 1.0,
             translate_y: 0.0,
@@ -356,7 +368,10 @@ impl OverlayWindow {
     /// Realizes the layered surface and lays out both input modes without stealing focus.
     pub fn pre_warm(&self) {
         let mut st = self.inner.borrow_mut();
-        st.update_overlay_size();
+        if let Err(err) = st.update_overlay_size() {
+            show_warning_box("VerbaCore", &err);
+            return;
+        }
         st.left = -32000;
         st.top = -32000;
         st.alpha = 0;
@@ -370,6 +385,12 @@ impl OverlayWindow {
     /// Opens the overlay in persistent mode and optionally executes `query` immediately (used by GlobalHotkey & History Re-query).
     pub fn open_persistent_and_query(&self, query: Option<&str>) {
         let mut st = self.inner.borrow_mut();
+        if !st.is_shown {
+            let source = unsafe { GetForegroundWindow() };
+            if source != st.hwnd {
+                st.source_hwnd = source;
+            }
+        }
         let gesture = st.gesture_counter.fetch_add(1, Ordering::SeqCst) + 1;
         st.enter_persistent_mode(gesture, false);
         if let Some(q) = query {
@@ -481,19 +502,61 @@ impl OverlayWindow {
 }
 
 impl OverlayState {
-    fn update_overlay_size(&mut self) {
-        let (_, _, work_w, work_h) = primary_work_area();
-        let dpi = dpi_scale_for_hwnd(self.hwnd);
-        let preset = self.settings.get().overlay_size;
-        let (base_w, base_h) = match preset {
-            OverlaySize::Small => (540.0f32, 440.0f32),
-            OverlaySize::Large => (900.0f32, 740.0f32),
-            OverlaySize::Medium | OverlaySize::Invalid(_) => (700.0f32, 600.0f32),
+    fn update_overlay_size(&mut self) -> Result<(), String> {
+        let primary = primary_monitor_geometry()?;
+        let settings = self.settings.get();
+        let rect = overlay_rect(
+            primary,
+            primary,
+            settings.overlay_size,
+            settings.popup_position,
+            dpi_scale_for_hwnd(self.hwnd),
+        );
+        self.width = rect.right - rect.left;
+        self.height = rect.bottom - rect.top;
+        Ok(())
+    }
+
+    fn update_geometry(&mut self, current_monitor: bool) -> Result<(), String> {
+        let primary = primary_monitor_geometry()?;
+        let settings = self.settings.get();
+        let target = if current_monitor {
+            overlay_monitor_geometry(OverlayMonitor::Foreground, self.hwnd)?
+        } else {
+            overlay_monitor_geometry(settings.overlay_monitor, self.source_hwnd)?
         };
-        let px_w = ((base_w * dpi).round() as i32).min((work_w as f32 * 0.9) as i32);
-        let px_h = ((base_h * dpi).round() as i32).min((work_h as f32 * 0.9) as i32);
-        self.width = px_w.max(320);
-        self.height = px_h.max(260);
+        let initial = overlay_rect(
+            primary,
+            target,
+            settings.overlay_size,
+            settings.popup_position,
+            dpi_scale_for_hwnd(self.hwnd),
+        );
+        // Move the reused HWND before querying its DPI; offscreen warm-up may use another monitor.
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                HWND::default(),
+                initial.left,
+                initial.top,
+                initial.right - initial.left,
+                initial.bottom - initial.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .map_err(|e| format!("SetWindowPos overlay failed: {e}"))?;
+        }
+        let rect = overlay_rect(
+            primary,
+            target,
+            settings.overlay_size,
+            settings.popup_position,
+            dpi_scale_for_hwnd(self.hwnd),
+        );
+        self.left = rect.left;
+        self.top = rect.top;
+        self.width = rect.right - rect.left;
+        self.height = rect.bottom - rect.top;
+        Ok(())
     }
 
     fn font_scale(&self) -> f32 {
@@ -545,7 +608,10 @@ impl OverlayState {
         if !self.input_prepared {
             self.prepare_input();
         }
-        self.update_overlay_size();
+        if let Err(err) = self.update_overlay_size() {
+            show_warning_box("VerbaCore", &err);
+            return;
+        }
         let prev_hold = self.hold_input_mode;
         self.hold_input_mode = true;
         let _ = self.render_surface();
@@ -553,38 +619,11 @@ impl OverlayState {
         let _ = self.render_surface();
     }
 
-    fn compute_popup_position(&self) -> (i32, i32) {
-        let (work_l, work_t, work_w, work_h) = primary_work_area();
-        let dpi = dpi_scale_for_hwnd(self.hwnd);
-        let margin = (20.0 * dpi).round() as i32;
-        let pos = self.settings.get().popup_position;
-
-        let x = match pos {
-            OverlayPosition::TopLeft
-            | OverlayPosition::CenterLeft
-            | OverlayPosition::BottomLeft => work_l + margin,
-            OverlayPosition::TopRight
-            | OverlayPosition::CenterRight
-            | OverlayPosition::BottomRight => work_l + work_w - self.width - margin,
-            _ => work_l + (work_w - self.width) / 2,
-        };
-        let y = match pos {
-            OverlayPosition::TopLeft | OverlayPosition::TopCenter | OverlayPosition::TopRight => {
-                work_t + margin
-            }
-            OverlayPosition::BottomLeft
-            | OverlayPosition::BottomCenter
-            | OverlayPosition::BottomRight => work_t + work_h - self.height - margin,
-            _ => work_t + (work_h - self.height) / 2,
-        };
-        (x, y)
-    }
-
     fn show_overlay(&mut self) {
-        self.update_overlay_size();
-        let (x, y) = self.compute_popup_position();
-        self.left = x;
-        self.top = y;
+        if let Err(err) = self.update_geometry(false) {
+            show_warning_box("VerbaCore", &err);
+            return;
+        }
         self.is_shown = true;
 
         unsafe {
@@ -614,6 +653,7 @@ impl OverlayState {
             let _ = SetTimer(self.hwnd, TIMER_ANIM, 16, None);
         }
         self.caps_lock.set_mouse_monitoring(true);
+        // MUTATION-CHECK Arc::clone(&self.ai).prewarm();
     }
 
     fn hide_overlay(&mut self) {
@@ -864,6 +904,12 @@ impl OverlayState {
                     foreground_hwnd
                 } else {
                     self.caps_lock.foreground_window_at_press()
+                };
+                let fg = if fg == self.hwnd.0 as isize {
+                    self.source_hwnd.0 as isize
+                } else {
+                    self.source_hwnd = HWND(fg as *mut c_void);
+                    fg
                 };
                 self.start_selection_grab(fg, gesture, false);
 
@@ -2084,6 +2130,34 @@ unsafe extern "system" fn overlay_wnd_proc(
     if ptr != 0 {
         let rc_ref = unsafe { &*(ptr as *const RefCell<OverlayState>) };
         match msg {
+            WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+                // SetWindowPos/UpdateLayeredWindow can deliver DPI messages while state is borrowed.
+                let _ = unsafe {
+                    PostMessageW(
+                        hwnd,
+                        WM_APP_GEOMETRY,
+                        WPARAM(usize::from(msg == WM_DPICHANGED)),
+                        LPARAM(0),
+                    )
+                };
+                return LRESULT(0);
+            }
+            WM_APP_GEOMETRY => {
+                if let Ok(mut st) = rc_ref.try_borrow_mut() {
+                    if st.is_shown && !st.is_closing {
+                        match st.update_geometry(w_param.0 != 0) {
+                            Ok(()) => {
+                                st.repaint_and_present();
+                                if !st.ime_comp.is_empty() {
+                                    st.on_ime_start_composition();
+                                }
+                            }
+                            Err(err) => show_warning_box("VerbaCore", &err),
+                        }
+                    }
+                }
+                return LRESULT(0);
+            }
             WM_APP_HOOK_QUEUE => {
                 if let Ok(mut st) = rc_ref.try_borrow_mut() {
                     st.drain_hook_events();

@@ -1,11 +1,13 @@
 use crate::i18n::LocalizationService;
 use crate::models::{
     ApiProvider, AppSettings, AzureAuthMode, InferenceProtocol, InstructionRole, LookupHistoryItem,
-    OutputTokenParameter, OverlayPosition, OverlaySize, ReasoningMode, ThemeMode, UiLanguage,
+    OutputTokenParameter, OverlayMonitor, OverlayPosition, OverlaySize, ReasoningMode, ThemeMode,
+    UiLanguage,
 };
 use crate::platform::win32::{
     apply_fluent_window_attributes, apply_start_with_windows, cached_module_handle,
-    copy_text_to_clipboard, dpi_scale_for_hwnd, primary_work_area, resolve_is_dark_theme,
+    copy_text_to_clipboard, dpi_scale_for_hwnd, primary_monitor_geometry, resolve_is_dark_theme,
+    show_warning_box,
 };
 use crate::services::ai::OpenAiService;
 use crate::services::cache::LookupCacheService;
@@ -37,10 +39,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW,
     IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowTextW, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
-    IDC_ARROW, SW_HIDE, SW_RESTORE, SW_SHOW, WINDOW_EX_STYLE, WM_CHAR, WM_CLOSE, WM_ERASEBKGND,
-    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_PAINT,
-    WM_SIZE, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, CS_HREDRAW, CS_VREDRAW,
+    GWLP_USERDATA, IDC_ARROW, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
+    WINDOW_EX_STYLE, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_PAINT, WM_SIZE, WNDCLASSW,
+    WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
 };
 
 const WM_APP_ENTRA_TEST_DONE: u32 = 0x8040;
@@ -219,6 +222,7 @@ enum DropdownKind {
     UiLanguage,
     Position,
     Size,
+    Monitor,
 }
 
 #[derive(Debug, Clone)]
@@ -273,6 +277,7 @@ pub struct SettingsViewModel {
     pub selected_ui_language: UiLanguage,
     pub popup_position: OverlayPosition,
     pub overlay_size: OverlaySize,
+    pub overlay_monitor: OverlayMonitor,
     pub start_with_windows: bool,
     pub auto_check_update: bool,
     pub enable_lookup_cache: bool,
@@ -327,6 +332,7 @@ impl SettingsViewModel {
             selected_ui_language: UiLanguage::Korean,
             popup_position: OverlayPosition::CenterCenter,
             overlay_size: OverlaySize::Medium,
+            overlay_monitor: OverlayMonitor::Foreground,
             start_with_windows: false,
             auto_check_update: true,
             enable_lookup_cache: true,
@@ -377,6 +383,7 @@ impl SettingsViewModel {
         self.selected_ui_language = s.ui_language;
         self.popup_position = s.popup_position;
         self.overlay_size = s.overlay_size;
+        self.overlay_monitor = s.overlay_monitor;
         self.start_with_windows = s.start_with_windows;
         self.auto_check_update = s.auto_check_update;
         self.enable_lookup_cache = s.enable_lookup_cache;
@@ -408,12 +415,21 @@ impl SettingsViewModel {
         self.is_azure() && self.azure_auth_mode == AzureAuthMode::EntraServicePrincipal
     }
 
+    pub fn uses_entra_cli(&self) -> bool {
+        self.is_azure() && self.azure_auth_mode == AzureAuthMode::EntraAzureCli
+    }
+
+    pub fn uses_entra(&self) -> bool {
+        self.uses_entra_sp() || self.uses_entra_cli()
+    }
+
     pub fn set_azure_auth_mode(&mut self, mode: AzureAuthMode) {
         self.azure_auth_mode = mode;
     }
 
+    /// Both Entra ID modes authorize through the same RBAC role on the resource.
     pub fn azure_auth_hint(&self) -> Option<&'static str> {
-        if !self.uses_entra_sp() {
+        if !self.uses_entra() {
             return None;
         }
         if self.is_foundry() {
@@ -615,6 +631,7 @@ impl SettingsViewModel {
             s.theme = self.selected_theme;
             s.popup_position = self.popup_position;
             s.overlay_size = self.overlay_size;
+            s.overlay_monitor = self.overlay_monitor;
             s.ui_language = self.selected_ui_language;
             s.auto_check_update = self.auto_check_update;
             s.enable_lookup_cache = self.enable_lookup_cache;
@@ -728,9 +745,12 @@ impl SettingsWindow {
         let surface = DibSurface::new(&d2d)?;
 
         let title_str = vm.loc.get("Settings_Title");
-        let (work_l, work_t, work_w, work_h) = primary_work_area();
-        let win_w = 500;
-        let win_h = 660;
+        let work = primary_monitor_geometry()?.work;
+        let (work_l, work_t) = (work.left, work.top);
+        let (work_w, work_h) = (work.right - work.left, work.bottom - work.top);
+        let dpi = dpi_scale_for_hwnd(HWND::default());
+        let win_w = ((500.0 * dpi).round() as i32).min(work_w);
+        let win_h = ((660.0 * dpi).round() as i32).min(work_h);
         let x = work_l + (work_w - win_w) / 2;
         let y = work_t + (work_h - win_h) / 2;
 
@@ -1073,6 +1093,7 @@ fn paint_settings_frame(
         if vm.is_azure() {
             let auth_lbl = match vm.azure_auth_mode {
                 AzureAuthMode::EntraServicePrincipal => vm.loc.get("Settings_AzureAuthEntraSp"),
+                AzureAuthMode::EntraAzureCli => vm.loc.get("Settings_AzureAuthEntraCli"),
                 _ => vm.loc.get("Settings_AzureAuthApiKey"),
             };
             draw_combo_card(
@@ -1094,14 +1115,17 @@ fn paint_settings_frame(
             );
         }
 
-        if vm.uses_entra_sp() {
+        if vm.uses_entra() {
+            let tenant_hint = vm
+                .uses_entra_cli()
+                .then(|| vm.loc.get("Settings_AzureCliTenantHint"));
             draw_text_input_card(
                 d2d,
                 &surface.rt,
                 vm.loc.get("Settings_AzureTenantId"),
                 &vm.azure_tenant_id,
                 "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
-                None,
+                tenant_hint,
                 EditField::AzureTenantId,
                 focused_field,
                 ime_comp,
@@ -1111,42 +1135,46 @@ fn paint_settings_frame(
                 pal,
                 hits,
             );
-            draw_text_input_card(
-                d2d,
-                &surface.rt,
-                vm.loc.get("Settings_AzureClientId"),
-                &vm.azure_client_id,
-                "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
-                None,
-                EditField::AzureClientId,
-                focused_field,
-                ime_comp,
-                card_l,
-                card_r,
-                &mut y,
-                pal,
-                hits,
-            );
-            draw_secret_card(
-                d2d,
-                &surface.rt,
-                vm.loc.get("Settings_AzureClientSecret"),
-                &vm.azure_client_secret,
-                vm.show_client_secret,
-                vm.loc.get("Settings_AzureClientSecretPlaceholder"),
-                EditField::AzureClientSecret,
-                HitAction::ToggleShowClientSecret,
-                focused_field == Some(EditField::AzureClientSecret),
-                ime_comp,
-                card_l,
-                card_r,
-                &mut y,
-                pal,
-                hits,
-                &mut record_label,
-            );
+            if vm.uses_entra_sp() {
+                draw_text_input_card(
+                    d2d,
+                    &surface.rt,
+                    vm.loc.get("Settings_AzureClientId"),
+                    &vm.azure_client_id,
+                    "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+                    None,
+                    EditField::AzureClientId,
+                    focused_field,
+                    ime_comp,
+                    card_l,
+                    card_r,
+                    &mut y,
+                    pal,
+                    hits,
+                );
+                draw_secret_card(
+                    d2d,
+                    &surface.rt,
+                    vm.loc.get("Settings_AzureClientSecret"),
+                    &vm.azure_client_secret,
+                    vm.show_client_secret,
+                    vm.loc.get("Settings_AzureClientSecretPlaceholder"),
+                    EditField::AzureClientSecret,
+                    HitAction::ToggleShowClientSecret,
+                    focused_field == Some(EditField::AzureClientSecret),
+                    ime_comp,
+                    card_l,
+                    card_r,
+                    &mut y,
+                    pal,
+                    hits,
+                    &mut record_label,
+                );
+            }
             let test_left = if vm.entra_test_in_progress {
                 vm.loc.get("Settings_EntraTesting")
+            } else if vm.uses_entra_cli() {
+                vm.loc.get("Settings_EntraCliTestLabel")
             } else {
                 vm.loc.get("Settings_EntraTestLabel")
             };
@@ -1412,6 +1440,22 @@ fn paint_settings_frame(
             hits,
         );
         let pos_disp = vm.loc.position_label(vm.popup_position);
+        draw_inline_combo_row_card(
+            d2d,
+            &surface.rt,
+            vm.loc.get("Settings_OverlayMonitor"),
+            Some(vm.loc.get("Settings_OverlayMonitorHint")),
+            vm.loc.monitor_label(vm.overlay_monitor),
+            DropdownKind::Monitor,
+            None,
+            focused_field,
+            ime_comp,
+            card_l,
+            card_r,
+            &mut y,
+            pal,
+            hits,
+        );
         draw_inline_combo_row_card(
             d2d,
             &surface.rt,
@@ -3050,6 +3094,7 @@ impl SettingsWinState {
             DropdownKind::AzureAuthMode => vec![
                 self.vm.loc.get("Settings_AzureAuthApiKey").to_string(),
                 self.vm.loc.get("Settings_AzureAuthEntraSp").to_string(),
+                self.vm.loc.get("Settings_AzureAuthEntraCli").to_string(),
             ],
             DropdownKind::Protocol => vec![
                 "OpenAI Chat Completions".to_string(),
@@ -3111,6 +3156,14 @@ impl SettingsWinState {
                 .iter()
                 .map(|s| self.vm.loc.size_label(*s).to_string())
                 .collect(),
+            DropdownKind::Monitor => [
+                OverlayMonitor::Primary,
+                OverlayMonitor::Foreground,
+                OverlayMonitor::Cursor,
+            ]
+            .iter()
+            .map(|m| self.vm.loc.monitor_label(*m).to_string())
+            .collect(),
         }
     }
 
@@ -3118,10 +3171,10 @@ impl SettingsWinState {
         match kind {
             DropdownKind::Provider => self.vm.set_provider(text),
             DropdownKind::AzureAuthMode => {
-                let mode = if idx == 1 {
-                    AzureAuthMode::EntraServicePrincipal
-                } else {
-                    AzureAuthMode::ApiKey
+                let mode = match idx {
+                    1 => AzureAuthMode::EntraServicePrincipal,
+                    2 => AzureAuthMode::EntraAzureCli,
+                    _ => AzureAuthMode::ApiKey,
                 };
                 self.vm.set_azure_auth_mode(mode);
             }
@@ -3182,6 +3235,9 @@ impl SettingsWinState {
             }
             DropdownKind::Size => {
                 self.vm.overlay_size = OverlaySize::from_i32(idx as i32);
+            }
+            DropdownKind::Monitor => {
+                self.vm.overlay_monitor = OverlayMonitor::from_i32(idx as i32);
             }
         }
     }
@@ -3507,6 +3563,32 @@ unsafe extern "system" fn settings_wnd_proc(
     if ptr != 0 {
         let rc_ref = unsafe { &*(ptr as *const RefCell<SettingsWinState>) };
         match msg {
+            WM_DPICHANGED => {
+                if l_param.0 != 0 {
+                    let rect = unsafe { *(l_param.0 as *const RECT) };
+                    if let Err(err) = unsafe {
+                        SetWindowPos(
+                            hwnd,
+                            HWND::default(),
+                            rect.left,
+                            rect.top,
+                            rect.right - rect.left,
+                            rect.bottom - rect.top,
+                            SWP_NOACTIVATE | SWP_NOZORDER,
+                        )
+                    } {
+                        show_warning_box(
+                            "VerbaCore",
+                            &format!("SetWindowPos settings failed: {err}"),
+                        );
+                    }
+                }
+                if let Ok(mut st) = rc_ref.try_borrow_mut() {
+                    st.open_menu = None;
+                    st.invalidate();
+                }
+                return LRESULT(0);
+            }
             WM_ERASEBKGND => return LRESULT(1),
             WM_PAINT => {
                 if let Ok(mut st) = rc_ref.try_borrow_mut() {

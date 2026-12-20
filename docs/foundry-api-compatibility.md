@@ -120,12 +120,54 @@ with `Authorization: Bearer <token>`), including resources with `disableLocalAut
 deployments. Client secrets are encrypted at rest via Windows DPAPI (`azureClientSecretProtected`),
 Settings includes a one-click **Test Auth** verification action, and acquired Bearer tokens are cached
 in memory with both monotonic and wall-clock UTC expiry checks until 5 minutes before expiry (safe across
-Windows sleep/hibernation, and evicted immediately on credential rotation or HTTP 401). Interactive user
-browser sign-in, project-endpoint SDK agents, Responses API, tool execution, and multimodal requests remain out of scope.
+Windows sleep/hibernation, and evicted immediately on credential rotation or HTTP 401). A VerbaCore-owned
+interactive browser sign-in, project-endpoint SDK agents, Responses API, tool execution, and multimodal requests remain out of scope.
 
-No Azure deployment, subscription modification, customer credential use, or paid
-inference call was performed. Local HTTP fixtures prove request/response contracts,
-not regional availability, authorization, quota, or live model compatibility.
+**Microsoft Entra ID Azure CLI sign-in** (`azure_auth_mode = EntraAzureCli`) sends the same
+`Authorization: Bearer <token>` requests to the same endpoints and audiences, but VerbaCore stores no
+client ID or secret. It runs `az account get-access-token --resource <audience> --output json`
+(plus `--tenant <id>` only when the optional Tenant ID is set) as a hidden child process, where
+`<audience>` is `https://cognitiveservices.azure.com` for Azure OpenAI and `https://ai.azure.com`
+for Foundry. User sign-in is delegated to `az login`; VerbaCore does not open a browser itself.
+
+- The process is bounded by a 30 second deadline and by the lookup `CancelToken`. On either, the
+  whole process tree is terminated (`taskkill /T`), so no orphaned `az`/`python` child keeps running.
+- Only a conservative argument character set (letters, digits, `-`, `.`, `_`, and `:` `/` for the
+  resource URL) reaches the command line, because `az` is a `.cmd` script run through `cmd.exe`.
+  Anything else, including the `common`/`organizations`/`consumers` pseudo tenants, is rejected
+  before a process starts.
+- Token text is never placed in an error message or `Debug` output. Failures map to actionable
+  guidance: Azure CLI missing, sign-in required (`az login`), timeout, cancellation, or unparseable output.
+- Tokens are cached in memory under a key built from the audience and tenant (a separate domain tag
+  keeps these keys disjoint from Service Principal keys). The cache follows the same safety margin as
+  the Service Principal flow, is cleared by **Test Auth** and by HTTP 401, and never reaches disk.
+- Token acquisition is single-flight and warmed up. When the popup is shown and no usable token is
+  cached, a background `VerbaCore.TokenWarm` thread requests one, so the first lookup normally finds
+  it cached. A lookup that starts during the warm-up waits for it (still honoring its `CancelToken`)
+  and reuses the result instead of starting a second `az`. A failed warm-up is silent and is not
+  repeated for 30 seconds; the lookup that follows tries on its own and reports the actionable error.
+  Nothing is warmed at startup or when settings are saved, and API key mode never warms up.
+- Authorization stays in Azure RBAC. The signed-in user, or a group the user belongs to, needs
+  `Cognitive Services OpenAI User` (or an equivalent data-plane role) on the resource. Every device
+  that uses this mode needs its own `az login` by a member of that group.
+- As with the Service Principal mode, the token is sent to the configured HTTPS endpoint. The
+  host is not restricted to Azure domains, so only configure endpoints you trust.
+
+Local HTTP fixtures prove request/response contracts, not regional availability,
+authorization, quota, or live model compatibility.
+
+A live smoke test of the Azure CLI sign-in mode used a Microsoft Entra user holding
+`Cognitive Services OpenAI User` on a Microsoft Foundry resource in Korea Central with a
+`gpt-5.4-mini` GlobalStandard deployment. The Azure OpenAI deployment path
+(`api-version=2024-10-21`, audience `https://cognitiveservices.azure.com`) and the Foundry
+`/openai/v1/chat/completions` path (audiences `https://ai.azure.com` and
+`https://cognitiveservices.azure.com`, hosts `*.cognitiveservices.azure.com` and
+`*.services.ai.azure.com`) all returned HTTP 200, and `verbacore-bench --verify-live-entra`
+completed streamed and non-streamed lookups in both provider modes. `az` takes about 1.3 to
+1.6 seconds to return a token; the warm-up above starts it when the popup opens, so a first lookup
+normally does not wait for it, and later lookups reuse the cached token. Not verified
+live: the Anthropic Messages path, the cache behavior across a full token lifetime, and
+organization policies that could block a particular deployment.
 
 For further automation, add an opt-in deployment profile keyed by the **actual
 publisher/model/version and API operation**, with a versioned capability record
@@ -134,13 +176,59 @@ not a guessed prefix. Unknown versions should retain conservative defaults, not
 inherit every capability of an older model. Official SDKs can simplify richer
 protocol support, but do not replace this capability policy.
 
+## Latency
+
+A lookup pays for a token (first lookup only), the server time to the first byte, and the decoding of the answer.
+The prompt size drives the second cost and the output length drives the third, so the Dictionary and Assist prompts
+are short and have a fixed layout. The Translate prompt is unchanged.
+
+Measured in December 2026 against a Microsoft Foundry resource in Korea Central with a `gpt-5.4-mini` GlobalStandard
+deployment, reasoning effort `none` or omitted. The calls were direct streamed `/openai/v1/chat/completions` requests
+with an Azure CLI token (not the app), repeated over several sessions. Values are medians in milliseconds, with the
+range of the per-session medians in parentheses. "First byte" is the time to the response headers, "first token" the
+time to the first content delta, and "total" the time to the end of the stream.
+
+| Mode | Prompt | Runs | First byte | First token | Total | Output tokens | Prompt tokens |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Dictionary | previous | 46 | 1260 (954-1326) | 1263 | 3521 (3216-3759) | 488 | 1011 |
+| Dictionary | current | 40 | 205 (201-209) | 206 | 1168 (1102-1181) | 206 | 284 |
+| Assist | previous | 16 | 693 (679-1252) | 695 | 3237 (3102-3906) | 596 | 359 |
+| Assist | current | 16 | 332 (318-340) | 341 | 1169 (1104-1177) | 172 | 170 |
+| Translate | unchanged | 21 | 472 (444-480) | 520 | 794 (794-943) | 95 | 443 |
+
+- About 1,000 prompt tokens cost about 1 second before the first byte; about 280 cost about 0.2 seconds. Wording
+  mattered too: trial prompts with imperative phrases such as "required" or "always keep" had a first byte of 450 to
+  700 ms at a similar size. The server-side cause is not verified.
+- Cutting the Dictionary output from about 490 to about 205 tokens removes most of the decode time.
+- Other models do not win in total time. With effort omitted, the `luna` and `terra` generations spend reasoning
+  tokens (first token 1.7 to 2.8 seconds). With effort `none` they reach the first token in 0.57 to 0.82 seconds, but
+  the automatic reasoning mode does not send `none`, and even then a short Dictionary lookup took 2.0 to 2.2 seconds
+  in total against 1.1 to 1.2 seconds for `gpt-5.4-mini`. `gpt-6.2-sol` rejects `none` (HTTP 400), `gpt-chat-latest`
+  accepts only `medium`, and `gpt-5.4-nano` writes longer answers with more format drift.
+- An asynchronous content filter policy attached to a copy of the deployment did not change the latency. The default
+  content filter stays in place.
+- Compressing the Translate prompt showed no measurable gain (total 714 to 978 ms against 794 to 943 ms). Dropping the
+  verbatim source paragraphs from the translation would bring the total to about 340 ms (9 runs), but it changes the
+  paragraph-by-paragraph layout shown in the popup, so the output contract is unchanged.
+
+The shorter Dictionary output is less detailed. It has one or two sentences where the previous prompt produced three
+paragraphs, two examples instead of three, no nuance tag on the examples, and no synonym or antonym list. Format
+adherence is not perfect: in trials, French `dépaysement` left its IPA outside backticks in 2 of 3 runs, and 1 of 6
+native-language inputs (`눈치`) omitted the foreign-word title; both stayed readable. A stray Cyrillic or Arabic letter
+inside the Korean phonetic spelling appeared in 5 of 510 outputs from other trial prompts, in none of the 40 outputs of
+the adopted prompt, and in none of 83 outputs of the previous prompt at effort `none` or omitted. These samples are too
+small to say whether the prompt changes that rate.
+
+The cache identity does not contain the prompt text, so an entry created with the previous, longer prompt is served
+until `cache_ttl_days` (default 7) expires. The benchmark scripts are not part of the repository.
+
 ## Validation
 
 ```powershell
 cargo test --release
 ```
 
-`tests/parity_and_contracts.rs` uses deterministic mock HTTP transports, `serde` settings snapshots, and offscreen Direct2D renders across four languages (`ko`, `en`, `ja`, `zh`) and two widths (`480`, `760`), checking label overflow, option state resets, custom model preservation, and invalid-save rejection without writing user settings or calling an AI service. This does not replace a live deployment smoke test.
+`tests/parity_and_contracts.rs` uses deterministic mock HTTP transports, a fake Azure CLI token source, a fake `az.cmd` (argument validation, bounded output capture, timeout, cancellation, and process-tree termination), `serde` settings snapshots, and offscreen Direct2D renders across four languages (`ko`, `en`, `ja`, `zh`) and two widths (`480`, `760`), checking label overflow, option state resets, custom model preservation, and invalid-save rejection without writing user settings or calling an AI service or the real Azure CLI. `entra_token_prewarm_contract` drives the token warm-up with a delayed fake `az` (one `az` run for a lookup that arrives mid-warm-up, no repeat when cached, silent failure with back-off, no warm-up for API key mode, cancellation while waiting), and `lookup_prompts_stay_lean_and_keep_the_output_contract` pins the output layout and length ceilings of the Dictionary and Assist prompts. The tests do not assert latency. This does not replace a live deployment smoke test.
 
 ## Sources
 

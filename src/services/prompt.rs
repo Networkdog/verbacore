@@ -46,14 +46,10 @@ impl PromptBuilder {
     ) -> String {
         match mode {
             LookupMode::Dictionary => format!(
-                "You are a top-tier linguist and etymology expert. \
-The user's native language is {native_language} and their primary foreign language is {foreign_language}. \
-When the user inputs a {foreign_language} word, explain it in {native_language}. \
-When the user inputs a {native_language} word, find the best matching {foreign_language} word and explain THAT {foreign_language} word in {native_language}. \
-The heading, IPA, and examples must all be for the {foreign_language} word — NOT for the {native_language} input. \
-When the user inputs a word in any other language, explain it in {native_language} with references to {foreign_language} equivalents where helpful. \
-Provide IPA for the {foreign_language} word's pronunciation. Write all explanations in natural {native_language}. \
-Use Markdown formatting. Output the Markdown directly; do not wrap the whole response in a code fence."
+                "You are an expert linguist and etymologist. \
+The user's native language is {native_language}; their foreign language is {foreign_language}. \
+Explain words in {native_language}. \
+Output Markdown directly, never wrapped in a code fence."
             ),
             LookupMode::Translate => format!(
                 "You are a professional translator. \
@@ -66,9 +62,9 @@ Use Markdown formatting for readability. Output the Markdown directly; do not wr
             ),
             LookupMode::Assist => format!(
                 "You are a knowledgeable assistant. The user's native language is {native_language}. \
-The user has selected some text (code, a URL, an error message, a formula, or other non-language content) and wants to understand it. \
-Infer what the user most likely wants to know about the given text, and answer that question directly in {native_language}. \
-Be concise but thorough. Use Markdown formatting. Output the Markdown directly; do not wrap the whole response in a code fence."
+The user selected non-language text (code, URL, error, formula, config, log). \
+Say what it is and answer what they most likely want to know, in {native_language}. \
+Output Markdown directly, never wrapped in a code fence."
             ),
             LookupMode::Invalid(_) => "You are a helpful assistant.".to_string(),
         }
@@ -206,66 +202,23 @@ fn matches_stack_trace(input: &str) -> bool {
 
 fn build_dictionary_prompt(word: &str, native_language: &str, foreign_language: &str) -> String {
     format!(
-        "[Critical Rules]\n\
-- The user's native language is {native_language}. Their primary foreign language is {foreign_language}.\n\
-- Auto-detect the input language. Apply these rules:\n\
-  • If the input is in {foreign_language}: explain the {foreign_language} word in {native_language}.\n\
-  • If the input is in {native_language}: find the BEST MATCHING {foreign_language} word/expression, then explain THAT {foreign_language} word in {native_language}. The IPA, examples, and heading should all be for the {foreign_language} word, NOT the {native_language} input.\n\
-  • If the input is in a THIRD language: explain the word in {native_language}, with {foreign_language} equivalents where helpful.\n\
-- IMPORTANT: When the input is in {native_language}, the response must CENTER on the {foreign_language} equivalent. Start the response with the {foreign_language} word prominently, then explain it.\n\
-- Do NOT repeat the input word as a heading or title — the UI already displays it.\n\
-- Start directly with the {foreign_language} equivalent (if input is {native_language}) or the IPA pronunciation line.\n\
-- IPA must be for the {foreign_language} word's pronunciation (not the {native_language} input).\n\
-- Provide a phonetic approximation in {native_language} script.\n\
-- All explanatory text, examples, synonyms, and antonyms must be written in {native_language}.\n\
-- Synonyms and antonyms should be {foreign_language} words with {native_language} explanations.\n\
+        "Explain the input word.\n\
+- {foreign_language} input → explain it. {native_language} input → pick the best {foreign_language} equivalent, begin with a `## <that word>` line, and explain THAT word. Other language → explain in {native_language} with {foreign_language} equivalents.\n\
+- Never repeat the input as a title (the UI shows it). IPA and examples are for the {foreign_language} word. Wrap IPA and phonetic spelling in backticks. All prose in {native_language}. Be brief: never invent etymology, no synonym lists, no intro or closing remarks.\n\
 \n\
-[Formatting Rules]\n\
-- Use rich markdown formatting throughout.\n\
-- Wrap IPA and phonetic approximation in backticks for visual distinction.\n\
-- Use a blockquote (>) for the etymology breakdown — start with 📌 and **bold** the root parts.\n\
-- Use a horizontal rule (---) to separate the storytelling from the examples/synonyms section.\n\
-- Use **bold** for key terms and concepts within storytelling paragraphs.\n\
-- Use *italic* for nuance notes and subtle contextual hints.\n\
-- Add emoji to section headings for visual clarity.\n\
+Fill in this template exactly (every line is required; {{slots}} are yours to fill):\n\
+`/ˈ{{IPA}}/` `{{phonetic in {native_language} script}}`\n\
+**{{POS}}** {{meaning}}; **{{POS}}** {{meaning}}\n\
 \n\
-[Instructions]\n\
-1. Storytelling Format: NEVER use numbers or subtitles in the explanation. Write natural, engaging prose in 3 paragraphs or fewer.\n\
-2. Etymology & Visualization: Break down the word's roots/prefixes/suffixes inside a blockquote. Provide vivid imagery for intuitive understanding.\n\
-3. Plain Language: If you use difficult or technical terms in {native_language}, immediately rephrase them in easy everyday {native_language}.\n\
-4. Native Nuances: Describe how native speakers actually use this word — contexts, emotional tones, formality, connotations, idioms.\n\
-5. Pronunciation: IPA for the {foreign_language} word + closest phonetic spelling in {native_language} script, both in backticks.\n\
+> 📌 **{{source word or roots}}** ({{origin meaning}}): {{one-line origin story}}\n\
 \n\
-[Output Template — when input is in {foreign_language}]\n\
-`/ˈIPA/` `phonetic in {native_language}`\n\
-**{{POS}}** {{meaning in {native_language}}}; **{{POS}}** {{meaning in {native_language}}}\n\
-\n\
-> 📌 **{{root/prefix}}** ({{origin meaning}}) + **{{root/suffix}}** ({{origin meaning}}): {{brief origin story in {native_language}}}\n\
-\n\
-{{3 paragraphs max of storytelling explanation in {native_language}. Use **bold** for key terms and *italic* for nuances.}}\n\
+{{two short sentences on the core nuance and register, **bold** key terms}}\n\
 \n\
 ---\n\
 \n\
 ## 활용 예시\n\
-* **{{example sentence in {foreign_language}}}** — {{translation in {native_language}}} *({{brief nuance note}})*\n\
-* **{{example sentence in {foreign_language}}}** — {{translation in {native_language}}} *({{brief nuance note}})*\n\
-* **{{example sentence in {foreign_language}}}** — {{translation in {native_language}}} *({{brief nuance note}})*\n\
-\n\
-[Output Template — when input is in {native_language}]\n\
-## {{best matching {foreign_language} word}}\n\
-`/ˈIPA/` `phonetic in {native_language}`\n\
-**{{POS}}** {{meaning in {native_language}}}; **{{POS}}** {{meaning in {native_language}}}\n\
-\n\
-> 📌 **{{root/prefix}}** ({{origin meaning}}) + **{{root/suffix}}** ({{origin meaning}}): {{brief origin story in {native_language}}}\n\
-\n\
-{{3 paragraphs max explaining how the {foreign_language} word is used. Written in {native_language}. Use **bold** for key terms and *italic* for nuances.}}\n\
-\n\
----\n\
-\n\
-## 활용 예시\n\
-* **{{example sentence in {foreign_language}}}** — {{translation in {native_language}}} *({{brief nuance note}})*\n\
-* **{{example sentence in {foreign_language}}}** — {{translation in {native_language}}} *({{brief nuance note}})*\n\
-* **{{example sentence in {foreign_language}}}** — {{translation in {native_language}}} *({{brief nuance note}})*\n\
+* **{{example in {foreign_language}}}** — {{{native_language} translation}}\n\
+* **{{example in {foreign_language}}}** — {{{native_language} translation}}\n\
 \n\
 [Input Word]: {word}"
     )
@@ -310,30 +263,12 @@ Do NOT include any heading like \"번역\", \"Translation\", \"원본\", or \"Or
 
 fn build_assist_prompt(text: &str, native_language: &str) -> String {
     format!(
-        "[Rules]\n\
-- The user's native language is {native_language}.\n\
-- The user has selected the following text and wants to understand it.\n\
-- Analyze the text and determine what it is (code, error message, URL, formula, config, log, data, etc.).\n\
-- Infer the most useful question the user would ask about this text, and answer it.\n\
-- Examples of useful responses:\n\
-  • Code snippet → explain what it does, key logic, potential issues\n\
-  • Error/stack trace → explain the cause and suggest fixes\n\
-  • URL → describe what the link points to and its purpose\n\
-  • Formula/expression → explain the meaning and result\n\
-  • Config/JSON/XML → explain the structure and key settings\n\
-  • Log output → summarize what happened and highlight important entries\n\
-- Write the entire response in {native_language}.\n\
-- Use rich markdown formatting for readability.\n\
-- Be concise but thorough — aim for practical, actionable insight.\n\
+        "Explain the selected text in {native_language}: what it is, then the key point (what it does / the cause and fix / where it leads). \
+Keep it under about 120 words. Reply as `### 💡 <short title>` followed by the explanation.\n\
 \n\
 [Input Text]\n\
 ```\n\
 {text}\n\
-```\n\
-\n\
-[Output Format]\n\
-### 💡 (a short title describing what the input is, in {native_language})\n\
-\n\
-(clear, practical explanation in {native_language})"
+```"
     )
 }

@@ -4,9 +4,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use verbacore::i18n::LocalizationService;
-use verbacore::models::{AppSettings, LookupMode, UiLanguage};
+use verbacore::models::{AppSettings, LookupMode, OverlayMonitor, OverlaySize, UiLanguage};
 use verbacore::platform::hooks::{CapsLockService, HookEvent};
 use verbacore::platform::selection::{CursorTextService, SELECTION_TIMEOUT_MS};
+use verbacore::platform::win32::{
+    dpi_scale_for_hwnd, enable_per_monitor_v2_dpi, overlay_monitor_geometry, overlay_rect,
+    primary_monitor_geometry,
+};
 use verbacore::services::ai::{AiError, OpenAiService};
 use verbacore::services::cache::LookupCacheService;
 use verbacore::services::dpapi;
@@ -20,7 +24,7 @@ use verbacore::ui::d2d::D2dEngine;
 use verbacore::ui::overlay::{LookupBackend, OverlayWindow};
 use verbacore::ui::settings_window::{render_settings_offscreen, SettingsViewModel};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
@@ -30,15 +34,17 @@ use windows::Win32::System::ProcessStatus::{
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
 use windows::Win32::UI::Input::KeyboardAndMouse::{mouse_event, SetFocus, MOUSEEVENTF_MOVE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DestroyWindow, DispatchMessageW, PeekMessageW, SendMessageW,
-    SetForegroundWindow, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
-    HHOOK, MSG, PM_REMOVE, SW_SHOWNOACTIVATE, WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_MOUSEMOVE, WS_CHILD, WS_POPUP, WS_VISIBLE,
+    CallNextHookEx, CreateWindowExW, DestroyWindow, DispatchMessageW, GetWindowRect, PeekMessageW,
+    SendMessageW, SetForegroundWindow, SetWindowsHookExW, ShowWindow, TranslateMessage,
+    UnhookWindowsHookEx, HHOOK, MSG, PM_REMOVE, SW_SHOWNOACTIVATE, WH_MOUSE_LL, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEMOVE, WM_SETTINGCHANGE, WS_CHILD,
+    WS_POPUP, WS_VISIBLE,
 };
 
 struct NoNetworkBackend {
     last_input: Mutex<Option<String>>,
     call_count: AtomicUsize,
+    prewarm_count: AtomicUsize,
 }
 
 impl NoNetworkBackend {
@@ -46,6 +52,7 @@ impl NoNetworkBackend {
         Arc::new(Self {
             last_input: Mutex::new(None),
             call_count: AtomicUsize::new(0),
+            prewarm_count: AtomicUsize::new(0),
         })
     }
 
@@ -55,6 +62,10 @@ impl NoNetworkBackend {
 
     fn count(&self) -> usize {
         self.call_count.load(Ordering::SeqCst)
+    }
+
+    fn prewarms(&self) -> usize {
+        self.prewarm_count.load(Ordering::SeqCst)
     }
 }
 
@@ -73,6 +84,10 @@ impl LookupBackend for NoNetworkBackend {
         Err(AiError::Validation(
             "Network calls are forbidden in popup tests.".to_string(),
         ))
+    }
+
+    fn prewarm(self: Arc<Self>) {
+        self.prewarm_count.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -166,6 +181,9 @@ fn run_offscreen_popup_suite() -> Result<(), String> {
     caps.emit_synthetic(HookEvent::CapsLockPressed { foreground_hwnd: 0 });
     pump_until(|| overlay.is_shown(), Duration::from_secs(1));
     let first_ui_ready_ms = t_first.elapsed().as_secs_f64() * 1000.0;
+    if ai.prewarms() == 0 {
+        return Err("Opening the popup did not hint the backend to prewarm.".to_string());
+    }
 
     overlay.set_input_text_for_test("한글");
     let snap_input_path = std::env::temp_dir().join("VerbaCore-rust-popup-input.png");
@@ -202,8 +220,12 @@ fn run_offscreen_popup_suite() -> Result<(), String> {
             let _ = EmptyWorkingSet(GetCurrentProcess());
         }
         let t_trim = Instant::now();
+        let prewarms_before = ai.prewarms();
         caps.emit_synthetic(HookEvent::CapsLockPressed { foreground_hwnd: 0 });
         pump_until(|| overlay.is_shown(), Duration::from_secs(1));
+        if ai.prewarms() <= prewarms_before {
+            return Err("Reopening the popup did not hint the backend to prewarm.".to_string());
+        }
         let ui_ms = t_trim.elapsed().as_secs_f64() * 1000.0;
         let _ = overlay.render_snapshot_png(&snap_path)?;
         let render_ms = t_trim.elapsed().as_secs_f64() * 1000.0;
@@ -296,6 +318,142 @@ fn run_offscreen_popup_suite() -> Result<(), String> {
     println!("Snapshot (markdown): {}", snap_md_path.display());
     let _ = history.clear();
 
+    let original_hwnd = overlay.hwnd();
+    for policy in [
+        OverlayMonitor::Primary,
+        OverlayMonitor::Foreground,
+        OverlayMonitor::Cursor,
+    ] {
+        for preset in [OverlaySize::Small, OverlaySize::Medium, OverlaySize::Large] {
+            overlay.hide_overlay();
+            if !pump_until(|| overlay.alpha() == 0, Duration::from_secs(2)) {
+                return Err("Overlay geometry test timed out hiding popup.".to_string());
+            }
+            settings.update(|s| {
+                s.overlay_monitor = policy;
+                s.overlay_size = preset;
+            });
+            overlay.open_persistent_and_query(None);
+            let target = overlay_monitor_geometry(policy, overlay.hwnd())?;
+            let primary = primary_monitor_geometry()?;
+            let expected = overlay_rect(
+                primary,
+                target,
+                preset,
+                settings.get().popup_position,
+                dpi_scale_for_hwnd(overlay.hwnd()),
+            );
+            let expected_size = (
+                expected.right - expected.left,
+                expected.bottom - expected.top,
+            );
+            if overlay.dimensions() != expected_size
+                || overlay.position() != (expected.left, expected.top)
+            {
+                return Err(format!(
+                    "Overlay primary-relative geometry mismatch for {policy:?}/{preset:?}."
+                ));
+            }
+            let before = overlay.dimensions();
+            let suggestion = RECT {
+                left: expected.left,
+                top: expected.top,
+                right: expected.left + 5000,
+                bottom: expected.top + 4000,
+            };
+            unsafe {
+                SendMessageW(
+                    overlay.hwnd(),
+                    WM_DPICHANGED,
+                    WPARAM(192 | (192 << 16)),
+                    LPARAM(&suggestion as *const RECT as isize),
+                );
+            }
+            pump_messages_for(Duration::from_millis(24));
+            let during = overlay.dimensions();
+            unsafe {
+                SendMessageW(overlay.hwnd(), WM_DISPLAYCHANGE, WPARAM(0), LPARAM(0));
+                SendMessageW(overlay.hwnd(), WM_SETTINGCHANGE, WPARAM(0), LPARAM(0));
+            }
+            pump_messages_for(Duration::from_millis(24));
+            let after = overlay.dimensions();
+            let mut native = RECT::default();
+            unsafe { GetWindowRect(overlay.hwnd(), &mut native) }.map_err(|e| e.to_string())?;
+            if before != during
+                || before != after
+                || overlay.hwnd() != original_hwnd
+                || (native.right - native.left, native.bottom - native.top) != expected_size
+            {
+                return Err(format!(
+                    "DPI/display messages changed fixed popup size for {policy:?}/{preset:?}."
+                ));
+            }
+            println!("GEOMETRY {policy:?}/{preset:?}: before={before:?}, during={during:?}, after={after:?}");
+        }
+    }
+    println!("PASS: three monitor policies, primary-relative presets, DPI/display/work-area messages, and fixed native HWND size");
+    overlay.hide_overlay();
+    if !pump_until(|| overlay.alpha() == 0, Duration::from_secs(2)) {
+        return Err("Overlay source-monitor test timed out hiding popup.".to_string());
+    }
+    let cursor_monitor = overlay_monitor_geometry(OverlayMonitor::Cursor, HWND::default())?;
+    let source = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            windows::core::w!("STATIC"),
+            windows::core::w!("VerbaCore monitor probe"),
+            WS_POPUP,
+            cursor_monitor.work.left + 40,
+            cursor_monitor.work.top + 40,
+            100,
+            100,
+            HWND::default(),
+            None,
+            verbacore::platform::win32::cached_module_handle(),
+            None,
+        )
+    }
+    .map_err(|e| format!("CreateWindowExW monitor probe failed: {e}"))?;
+    let source_check = (|| -> Result<(), String> {
+        settings.update(|s| {
+            s.overlay_monitor = OverlayMonitor::Foreground;
+            s.overlay_size = OverlaySize::Medium;
+        });
+        caps.emit_synthetic(HookEvent::CapsLockPressed {
+            foreground_hwnd: source.0 as isize,
+        });
+        if !pump_until(|| overlay.is_shown(), Duration::from_secs(1)) {
+            return Err("Overlay source-monitor test timed out opening popup.".to_string());
+        }
+        let expected = overlay_rect(
+            primary_monitor_geometry()?,
+            cursor_monitor,
+            OverlaySize::Medium,
+            settings.get().popup_position,
+            dpi_scale_for_hwnd(source),
+        );
+        let expected_size = (
+            expected.right - expected.left,
+            expected.bottom - expected.top,
+        );
+        if overlay.position() != (expected.left, expected.top)
+            || overlay.dimensions() != expected_size
+            || dpi_scale_for_hwnd(overlay.hwnd()) != dpi_scale_for_hwnd(source)
+        {
+            return Err("Overlay did not use the captured source monitor and DPI.".to_string());
+        }
+        caps.emit_synthetic(HookEvent::QuickTapReleased);
+        pump_messages_for(Duration::from_millis(24));
+        if overlay.dimensions() != expected_size {
+            return Err("QuickTap changed the captured monitor's popup size.".to_string());
+        }
+        println!("PASS: captured source monitor at ({}, {}), DPI={}, Hold/QuickTap size={expected_size:?}",
+            cursor_monitor.work.left, cursor_monitor.work.top, dpi_scale_for_hwnd(source));
+        Ok(())
+    })();
+    unsafe { DestroyWindow(source) }
+        .map_err(|e| format!("DestroyWindow monitor probe failed: {e}"))?;
+    source_check?;
     overlay.close_for_shutdown();
     println!(
         "PASS: hold text submission, cancellation, native HWND reuse, and outside-click dismissal"
@@ -730,6 +888,7 @@ fn run_microbenchmarks() -> Result<(), String> {
 }
 
 fn main() {
+    enable_per_monitor_v2_dpi();
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     if args.first().map(|s| s.as_str()) == Some("--decrypt-dpapi") {
@@ -785,6 +944,7 @@ fn main() {
 
         let t1 = Instant::now();
         let mut chunks = 0usize;
+        let mut first_chunk_ms = None;
         let res1 = svc
             .stream_completion(
                 "serendipity",
@@ -792,12 +952,16 @@ fn main() {
                 &snap.native_language,
                 &snap.foreign_language,
                 &cancel,
-                |_| chunks += 1,
+                |_| {
+                    first_chunk_ms.get_or_insert_with(|| t1.elapsed().as_secs_f64() * 1000.0);
+                    chunks += 1;
+                },
             )
             .expect("Live Azure OpenAI stream_completion failed");
         println!(
-            "PASS [live-aoai-stream]: chunks={chunks} chars={} elapsed={:.1}ms preview={:?}",
+            "PASS [live-aoai-stream]: chunks={chunks} chars={} first-chunk={:.1}ms elapsed={:.1}ms preview={:?}",
             res1.chars().count(),
+            first_chunk_ms.unwrap_or(0.0),
             t1.elapsed().as_secs_f64() * 1000.0,
             res1.lines().next().unwrap_or("")
         );
@@ -818,6 +982,38 @@ fn main() {
             t2.elapsed().as_secs_f64() * 1000.0,
             res2.lines().next().unwrap_or("")
         );
+
+        // Each fresh service starts with an empty token cache, like the app after the cached token
+        // expired. "prewarmed" gives the warm-up time to finish (the user holding CapsLock and
+        // typing); "prewarm-overlap" starts the lookup at once and must wait for the same `az` run.
+        for (label, settle) in [
+            ("prewarmed", Duration::from_millis(2500)),
+            ("prewarm-overlap", Duration::ZERO),
+        ] {
+            let warm = OpenAiService::new(Arc::clone(&settings));
+            warm.prewarm_credentials();
+            std::thread::sleep(settle);
+            let tw = Instant::now();
+            let mut first_ms = None;
+            let text = warm
+                .stream_completion(
+                    "ubiquitous",
+                    LookupMode::Dictionary,
+                    &snap.native_language,
+                    &snap.foreign_language,
+                    &cancel,
+                    |_| {
+                        first_ms.get_or_insert_with(|| tw.elapsed().as_secs_f64() * 1000.0);
+                    },
+                )
+                .expect("Live warm-up stream_completion failed");
+            println!(
+                "PASS [live-{label}]: chars={} first-chunk={:.1}ms elapsed={:.1}ms",
+                text.chars().count(),
+                first_ms.unwrap_or(0.0),
+                tw.elapsed().as_secs_f64() * 1000.0
+            );
+        }
 
         if let (Some(foundry_ep), Some(foundry_dep)) = (args.get(1), args.get(2)) {
             let mem = Arc::new(SettingsService::in_memory());

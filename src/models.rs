@@ -109,6 +109,7 @@ csharp_enum! {
     pub enum AzureAuthMode {
         ApiKey = 0 => "ApiKey",
         EntraServicePrincipal = 1 => "EntraServicePrincipal",
+        EntraAzureCli = 2 => "EntraAzureCli",
     }
     default = ApiKey
 }
@@ -182,6 +183,15 @@ csharp_enum! {
         Large = 2 => "Large",
     }
     default = Medium
+}
+
+csharp_enum! {
+    pub enum OverlayMonitor {
+        Primary = 0 => "Primary",
+        Foreground = 1 => "Foreground",
+        Cursor = 2 => "Cursor",
+    }
+    default = Foreground
 }
 
 csharp_enum! {
@@ -299,6 +309,7 @@ pub struct AppSettings {
     pub window_height: f64,
     pub popup_position: OverlayPosition,
     pub overlay_size: OverlaySize,
+    pub overlay_monitor: OverlayMonitor,
     pub auto_check_update: bool,
     #[serde(with = "dotnet_datetime")]
     pub last_update_check_utc: DateTime<Utc>,
@@ -339,6 +350,7 @@ impl Default for AppSettings {
             window_height: 680.0,
             popup_position: OverlayPosition::CenterCenter,
             overlay_size: OverlaySize::Medium,
+            overlay_monitor: OverlayMonitor::Foreground,
             auto_check_update: true,
             last_update_check_utc: dotnet_datetime::default_min_utc(),
             skipped_update_version: String::new(),
@@ -358,12 +370,29 @@ impl AppSettings {
         ) && self.azure_auth_mode == AzureAuthMode::EntraServicePrincipal
     }
 
+    /// Returns true when the selected provider is Azure OpenAI or Microsoft Foundry
+    /// and the Microsoft Entra ID user signed in to the Azure CLI (`az login`) is used.
+    pub fn uses_entra_azure_cli(&self) -> bool {
+        matches!(
+            self.provider,
+            ApiProvider::AzureOpenAI | ApiProvider::Foundry
+        ) && self.azure_auth_mode == AzureAuthMode::EntraAzureCli
+    }
+
+    /// Returns true when requests carry a Microsoft Entra ID bearer token instead of an API key.
+    pub fn uses_entra_bearer(&self) -> bool {
+        self.uses_entra_service_principal() || self.uses_entra_azure_cli()
+    }
+
     /// Returns true when the required authentication credentials for the active mode are present.
+    /// Azure CLI sign-in needs no stored secret; its availability is checked when the token is requested.
     pub fn has_configured_credentials(&self) -> bool {
         if self.uses_entra_service_principal() {
             !self.azure_tenant_id.trim().is_empty()
                 && !self.azure_client_id.trim().is_empty()
                 && !self.azure_client_secret.trim().is_empty()
+        } else if self.uses_entra_azure_cli() {
+            true
         } else {
             !self.api_key.is_empty()
         }

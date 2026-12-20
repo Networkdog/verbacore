@@ -7,7 +7,7 @@ VerbaCore is an ultra-lightweight Windows 10/11 native AI dictionary, translator
 - **Language**: Rust (Edition 2021, `rust-version = "1.80"`, Windows 10/11 `x86_64`)
 - **UI & Graphics**: Native Win32 + Direct2D (`ID2D1DCRenderTarget` SIMD software rasterizer over 32-bit premultiplied `DIBSection` + `UpdateLayeredWindow` for Overlay; DWM Mica/ImmersiveDarkMode + zero-allocation hidden memory trim for SettingsPanel) + DirectWrite (`D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT` for CJK/IPA/Emoji) + WIC (`IWICImagingFactory` for PNG export)
 - **IME**: Native Win32 IMM32 (`WM_IME_STARTCOMPOSITION`, `WM_IME_COMPOSITION`, `GCS_COMPSTR`, `GCS_RESULTSTR`, `ImmSetCompositionWindow`)
-- **AI & HTTP**: Native Windows `WinHTTP` (`winhttp.dll` OS TLS 1.2/1.3, automatic proxy, gzip/deflate decompression, instant handle-close cancellation) + SSE streaming (7 providers: OpenAI, AzureOpenAI, Anthropic, Google, OpenRouter, Custom, Foundry; AzureOpenAI & Foundry support both API Key and Microsoft Entra ID OAuth 2.0 Service Principal `client_credentials` with in-memory token caching); explicit Chat Completions / Anthropic Messages protocol
+- **AI & HTTP**: Native Windows `WinHTTP` (`winhttp.dll` OS TLS 1.2/1.3, automatic proxy, gzip/deflate decompression, instant handle-close cancellation) + SSE streaming (7 providers: OpenAI, AzureOpenAI, Anthropic, Google, OpenRouter, Custom, Foundry; AzureOpenAI & Foundry support API Key, Microsoft Entra ID OAuth 2.0 Service Principal `client_credentials`, and Microsoft Entra ID Azure CLI sign-in (`az account get-access-token` run as a cancellable child process) with in-memory token caching); explicit Chat Completions / Anthropic Messages protocol
 - **Markdown**: `pulldown-cmark` pull-parser + custom DirectWrite rich block/span layout engine
 - **Input**: CapsLock quasimodal keyboard/mouse hooks (`WH_KEYBOARD_LL` + `WH_MOUSE_LL`) on a dedicated `AboveNormal`-priority message-pump thread + Win32 `RegisterHotKey`
 - **Selection**: COM UIA3 (`IUIAutomationTextPattern`) + Office native object model (`OBJID_NATIVEOM` `IDispatch`) + MSAA/IAccessible2 (`IAccessibleText`) on a dedicated MTA worker thread
@@ -38,10 +38,11 @@ src/
 │   ├── settings.rs            — JSON settings load/save + DPAPI + 300ms debounce
 │   ├── history.rs             — 200-item history + 500ms debounce
 │   ├── cache.rs               — 500-entry LRU + TTL cache + request-v2 SHA-256 key builder
-│   ├── prompt.rs              — Zero-regex AutoSelectMode heuristics + Dictionary/Translate/Assist prompts
+│   ├── prompt.rs              — Zero-regex AutoSelectMode heuristics + Dictionary/Translate/Assist prompts (Dictionary/Assist are short fixed-layout templates)
 │   ├── markdown.rs            — Markdown fence unwrapper, echoed-title stripper, and pulldown-cmark block AST
 │   ├── winhttp.rs             — Native WinHTTP client with CancelToken handle-close interruption
-│   ├── ai.rs                  — 7-provider protocol-aware requests, validation, responses, and SSE parser
+│   ├── ai.rs                  — 7-provider protocol-aware requests, validation, responses, SSE parser, and single-flight Entra token acquisition with background warm-up
+│   ├── azcli.rs               — Azure CLI (`az account get-access-token`) token source: validated arguments, 30s deadline, CancelToken + process-tree termination, bounded output capture
 │   └── updater.rs             — GitHub latest.json check, SHA-256 verified download, and silent installer launcher
 ├── platform/
 │   ├── win32.rs               — DPI, DWM Mica/Cloak, registry autostart, clipboard, guarded Left-Alt foreground unlock
@@ -51,7 +52,7 @@ src/
 │   └── selection.rs           — Captured-window selection MTA worker, 2s deadline, supersession, password exclusion
 └── ui/
     ├── d2d.rs                 — Direct2D software DIBSection target, DirectWrite rich Markdown layout, WIC PNG encoder
-    ├── overlay.rs             — Transparent layered OverlayWindow, IMM32 IME composition, 220ms/180ms animations
+    ├── overlay.rs             — Transparent layered OverlayWindow, IMM32 IME composition, 220ms/180ms animations, Entra token warm-up on show
     ├── settings_window.rs     — Fluent SettingsWindow + SettingsViewModel + Historytab + memory trim on hide
     └── tray.rs                — Shell_NotifyIconW tray icon & localized popup menu
 
@@ -68,7 +69,11 @@ docs/
 - Keep `#![windows_subsystem = "windows"]` in `src/main.rs` so `VerbaCore.exe` never spawns a console window
 - Maintain 100% JSON & DPAPI backward compatibility in `src/models.rs` and `src/services/` (`camelCase` fields, `csharp_enum!` serializing integers and accepting both integers and strings, `.NET` ISO-8601 timestamps)
 - Keep tests completely isolated from `%AppData%\VerbaCore` using `SettingsService::in_memory()`, `HistoryService::in_memory()`, and `LookupCacheService::in_memory()`
+- Overlay dimensions are physical pixels at 30%/40%/50% of the primary monitor's full resolution. Never multiply them by destination DPI; fit proportionally only when the destination work area is too small. Capture the source HWND before activation and defer reentrant DPI geometry updates.
 - Use `CancelToken` across all blocking WinHTTP and MTA selection operations so cancellation aborts immediately without stalling UI or worker threads
+- Azure CLI sign-in (`AzureAuthMode::EntraAzureCli`) launches `az` only with plain-URL resource and `[A-Za-z0-9._-]` tenant arguments validated before any process starts, never echoes token output in errors or `Debug`, and terminates the whole process tree (`taskkill /T`) on `CancelToken` or deadline. Keep it behind the `AzureCliTokenSource` trait so tests use fakes and never the real `az`
+- Every Entra token acquisition (lookup, settings **Test Auth**, background warm-up) goes through `OpenAiService::acquire_entra_bearer_token_inner`, which holds the `entra_token_flight` lock so only one `az`/token-endpoint request runs at a time; waiters poll it with their own `CancelToken`. **Test Auth** forces a fresh token (`force_fresh`); a warm-up must never surface errors or retry sooner than `TOKEN_PREWARM_BACKOFF`
+- Dictionary and Assist prompts are latency-tuned contracts: a short fixed output template (no synonym lists, 2 examples, one-line etymology) instead of prose instructions. Prompt and output length dominate time-to-first-token and total time, and instruction wording changes first-byte latency, so re-measure with a streaming benchmark before lengthening or rewording them (`docs/foundry-api-compatibility.md`). The Translate prompt keeps its verbatim-original-then-translation paragraph contract because the overlay hides the echoed input once the first chunk arrives
 - API options are explicit contracts, not model-name heuristics. Omit optional sampling/reasoning/token overrides by default (Messages still requires `max_tokens`). Keep protocol, instruction role, thinking schema, and output-token parameter independent; validate incompatible combinations before HTTP. Do not automatically retry with altered semantics. See `docs/foundry-api-compatibility.md`
 
 ## Performance Patterns
@@ -82,6 +87,8 @@ docs/
 - **Popup window reuse & idle readiness**: `OverlayWindow::pre_warm()` realizes the HWND and warms both input layouts at `alpha = 0` without stealing focus. Ordinary reactivation reuses the native HWND without `SW_HIDE`, falling back only when shell-cloaked (`DWM_CLOAKED_SHELL`). The 16ms animation timer runs only during active transitions or spinner rotation (`0%` idle CPU)
 - **Independent foreground activation**: never uses `AttachThreadInput`. Quick-tap verifies foreground + keyboard focus with up to 6 asynchronous 40ms timer ticks and at most one guarded Left-Alt pair on the active input desktop when no modifiers are held
 - **Zero-regex prompt & title processing**: `PromptBuilder::auto_select_mode` and `strip_echoed_title` use direct UTF-8/char scanners without regex engine allocations; live Markdown streaming throttles layout to 200ms and unwraps outer ` ```markdown ` fences
+- **Short fixed-layout prompts**: Dictionary (~1,000 → ~300 prompt tokens, ~490 → ~200 output tokens) and Assist (~280 prompt tokens, under ~120 words) fill a template instead of following prose instructions. Measured on Foundry `gpt-5.4-mini` (no reasoning): Dictionary time-to-first-token ~1.0–1.3 s → ~0.25 s and a full lookup ~3.2–3.5 s → ~1.1–1.2 s; Assist ~3.1 s → ~1.2 s. Translate is unchanged (~0.95 s)
+- **Entra token warm-up**: `OverlayWindow` calls `LookupBackend::prewarm()` from `show_overlay()` (the one path every CapsLock, quick-tap, hotkey, and history activation shares). When the Entra Bearer cache is empty it starts a single `VerbaCore.TokenWarm` thread, hiding the ~1.5 s first `az account get-access-token` (or token endpoint) call. A lookup that arrives mid-warm-up waits on the single-flight lock instead of launching a second `az`. It is never started at app launch or on settings save, stays silent on failure, and backs off 30 s
 
 ## Key Architecture Decisions
 1. **CapsLock quasimodal**: `SetWindowsHookExW` `WH_KEYBOARD_LL` on a dedicated thread distinguishes QuickTap (<0.5s, no typing) from EnsoHold (≥0.5s or typed while held)

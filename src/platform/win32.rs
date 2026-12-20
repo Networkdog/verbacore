@@ -1,11 +1,17 @@
-use crate::models::ThemeMode;
+use crate::models::{OverlayMonitor, OverlayPosition, OverlaySize, ThemeMode};
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, POINT, RECT,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWM_CLOAKED_SHELL,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -29,8 +35,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CAPITAL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    MessageBoxW, SystemParametersInfoW, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK,
-    MB_YESNO, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    GetCursorPos, MessageBoxW, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO,
 };
 
 pub const SINGLE_INSTANCE_MUTEX_NAME: &str = "VerbaCore_B3F8A2E1-7C4D-4E5A-9B2F-1A3C5D7E9F0B";
@@ -341,19 +346,105 @@ pub fn apply_start_with_windows(enable: bool) {
     }
 }
 
-pub fn primary_work_area() -> (i32, i32, i32, i32) {
-    let mut rect = windows::Win32::Foundation::RECT::default();
-    unsafe {
-        let _ = SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            Some(&mut rect as *mut _ as *mut c_void),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        );
+#[derive(Clone, Copy, Debug)]
+pub struct MonitorGeometry {
+    pub bounds: RECT,
+    pub work: RECT,
+}
+
+fn monitor_geometry(monitor: HMONITOR) -> Result<MonitorGeometry, String> {
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return Err(format!(
+            "GetMonitorInfoW failed: {}",
+            windows::core::Error::from_win32()
+        ));
     }
-    let w = (rect.right - rect.left).max(800);
-    let h = (rect.bottom - rect.top).max(600);
-    (rect.left, rect.top, w, h)
+    Ok(MonitorGeometry {
+        bounds: info.rcMonitor,
+        work: info.rcWork,
+    })
+}
+
+pub fn primary_monitor_geometry() -> Result<MonitorGeometry, String> {
+    monitor_geometry(unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) })
+}
+
+pub fn overlay_monitor_geometry(
+    policy: OverlayMonitor,
+    source: HWND,
+) -> Result<MonitorGeometry, String> {
+    let monitor = unsafe {
+        match policy {
+            OverlayMonitor::Cursor => {
+                let mut pt = POINT::default();
+                GetCursorPos(&mut pt).map_err(|e| format!("GetCursorPos failed: {e}"))?;
+                MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+            }
+            OverlayMonitor::Foreground | OverlayMonitor::Invalid(_) if !source.0.is_null() => {
+                MonitorFromWindow(source, MONITOR_DEFAULTTONEAREST)
+            }
+            _ => MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY),
+        }
+    };
+    monitor_geometry(monitor)
+}
+
+/// Size is in physical pixels relative to the primary display, never multiplied by target DPI.
+pub fn overlay_rect(
+    primary: MonitorGeometry,
+    target: MonitorGeometry,
+    preset: OverlaySize,
+    position: OverlayPosition,
+    dpi_scale: f32,
+) -> RECT {
+    let ratio = match preset {
+        OverlaySize::Small => 0.3,
+        OverlaySize::Large => 0.5,
+        _ => 0.4,
+    };
+    let work_w = (target.work.right - target.work.left).max(1);
+    let work_h = (target.work.bottom - target.work.top).max(1);
+    let margin = (20.0 * dpi_scale).round() as i32;
+    let margin = margin.clamp(0, ((work_w.min(work_h) - 1) / 2).max(0));
+    let base_w = ((primary.bounds.right - primary.bounds.left) as f32 * ratio)
+        .round()
+        .max(1.0);
+    let base_h = ((primary.bounds.bottom - primary.bounds.top) as f32 * ratio)
+        .round()
+        .max(1.0);
+    let fit = ((work_w - 2 * margin) as f32 / base_w)
+        .min((work_h - 2 * margin) as f32 / base_h)
+        .min(1.0);
+    let width = (base_w * fit).round().max(1.0) as i32;
+    let height = (base_h * fit).round().max(1.0) as i32;
+    let left = match position {
+        OverlayPosition::TopLeft | OverlayPosition::CenterLeft | OverlayPosition::BottomLeft => {
+            target.work.left + margin
+        }
+        OverlayPosition::TopRight | OverlayPosition::CenterRight | OverlayPosition::BottomRight => {
+            target.work.right - margin - width
+        }
+        _ => target.work.left + (work_w - width) / 2,
+    };
+    let top = match position {
+        OverlayPosition::TopLeft | OverlayPosition::TopCenter | OverlayPosition::TopRight => {
+            target.work.top + margin
+        }
+        OverlayPosition::BottomLeft
+        | OverlayPosition::BottomCenter
+        | OverlayPosition::BottomRight => target.work.bottom - margin - height,
+        _ => target.work.top + (work_h - height) / 2,
+    };
+    RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
 }
 
 pub fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> bool {
